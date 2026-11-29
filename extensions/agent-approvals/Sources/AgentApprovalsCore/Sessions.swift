@@ -6,6 +6,7 @@ public enum AgentState: Sendable, Equatable {
 
 public struct AgentSession: Sendable, Identifiable, Equatable {
     public let id: String
+    public var source: AgentSource = .claude
     public var project: String
     public var cwd: String?
     public var branch: String?
@@ -18,6 +19,8 @@ public struct AgentSession: Sendable, Identifiable, Equatable {
     public var state: AgentState
     public var lastTool: String?
     public var startedAt: Date
+    /// When the current task (the latest prompt) began.
+    public var turnStartedAt: Date?
     public var lastActivity: Date
     public var endedAt: Date?
     public var messages = 0
@@ -40,6 +43,14 @@ public struct SessionBook: Sendable, Equatable {
         sessions.values.contains { now.timeIntervalSince($0.lastActivity) < seconds }
     }
 
+    /// What the closed Notch shows while agents work: the most recently active one first. A session that has
+    /// gone quiet for `staleAfter` (closed without telling us) doesn't count as working.
+    public func running(now: Date = Date(), staleAfter: TimeInterval = 600) -> [AgentSession] {
+        sessions.values
+            .filter { $0.state == .working && now.timeIntervalSince($0.lastActivity) < staleAfter }
+            .sorted { $0.lastActivity > $1.lastActivity }
+    }
+
     public var workingCount: Int { sessions.values.filter { $0.state == .working }.count }
 
     /// Returns true when the agent just finished a turn (Stop).
@@ -56,7 +67,8 @@ public struct SessionBook: Sendable, Equatable {
             return false
         }
         var session = sessions[event.sessionID] ?? AgentSession(
-            id: event.sessionID, project: event.project, cwd: event.cwd, state: .idle, startedAt: now, lastActivity: now)
+            id: event.sessionID, source: event.source, project: event.project, cwd: event.cwd, state: .idle,
+            startedAt: now, lastActivity: now)
         if event.cwd != nil { session.project = event.project; session.cwd = event.cwd }
         if let path = event.transcriptPath { session.transcriptPath = path }
         session.lastActivity = now
@@ -66,8 +78,13 @@ public struct SessionBook: Sendable, Equatable {
             session.state = .idle
         case "UserPromptSubmit":
             session.state = .working
+            session.turnStartedAt = now
             session.activity = nil
             if let task = ActivityText.task(from: event.prompt) { session.task = task }
+        case "Invocation":
+            // The agent is thinking between tools.
+            session.state = .working
+            if session.task == nil, let task = ActivityText.task(from: event.prompt) { session.task = task }
         case "PreToolUse", "PostToolUse":
             session.state = .working
             session.lastTool = event.toolName

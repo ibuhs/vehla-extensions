@@ -151,13 +151,13 @@ private func event(_ name: String, tool: String? = nil, command: String? = nil, 
 @Suite struct EndToEndTests {
     private func tempSocket() -> String { "/tmp/vaa-\(UUID().uuidString.prefix(8)).sock" }
 
-    private func runScript(socket: String, input: String) throws -> (out: String, status: Int32) {
+    private func runScript(socket: String, input: String, cursor: Bool = false, agent: String? = nil, event: String? = nil) throws -> (out: String, status: Int32) {
         let scriptURL = URL(fileURLWithPath: NSTemporaryDirectory() + "hook-\(UUID().uuidString).py")
         try HookInstaller.script.write(to: scriptURL, atomically: true, encoding: .utf8)
         defer { try? FileManager.default.removeItem(at: scriptURL) }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        p.arguments = ["-I", scriptURL.path]
+        p.arguments = ["-I", scriptURL.path] + (cursor ? ["cursor"] : []) + (agent.map { [$0] } ?? []) + (event.map { [$0] } ?? [])
         p.environment = ["VEHLA_AGENT_HOOK_SOCK": socket, "VEHLA_AGENT_HOOK_WAIT": "10"]
         let stdin = Pipe(), stdout = Pipe()
         p.standardInput = stdin
@@ -204,6 +204,79 @@ private func event(_ name: String, tool: String? = nil, command: String? = nil, 
         let result = try runScript(socket: tempSocket(), input: #"{"hook_event_name":"PermissionRequest"}"#)
         #expect(result.status == 0)
         #expect(result.out.isEmpty)
+    }
+
+    @Test func cursorGetsItsAnswerThroughTheScript() throws {
+        let path = tempSocket()
+        let server = HookServer(path: path) { data, reply in
+            reply(HookEvent.parse(data).flatMap { HookResponse.render(.deny("Not now"), for: $0) })
+        }
+        try server.start()
+        defer { server.stop() }
+        let json = #"{"conversation_id":"c","cursor_version":"2","hook_event_name":"beforeShellExecution","command":"ls"}"#
+        let result = try runScript(socket: path, input: json, cursor: true)
+        let obj = try #require(JSONSerialization.jsonObject(with: Data(result.out.utf8)) as? [String: Any])
+        #expect(obj["permission"] as? String == "deny" && result.status == 0)
+    }
+
+    /// Cursor may block a permission hook that prints nothing, so the script always gives it a valid reply.
+    @Test(arguments: [("beforeShellExecution", #"{"permission":"ask"}"#), ("beforeMCPExecution", #"{"permission":"ask"}"#),
+                      ("beforeSubmitPrompt", #"{"continue":true}"#), ("stop", "{}"), ("postToolUse", "{}"), ("x", "{}")])
+    func cursorFallsBackToItsOwnPromptWhenNobodyAnswers(event: String, expected: String) throws {
+        let json = #"{"conversation_id":"c","cursor_version":"2","hook_event_name":"\#(event)"}"#
+        // Nothing listening.
+        let missing = try runScript(socket: tempSocket(), input: json, cursor: true)
+        #expect(missing.status == 0 && missing.out == expected)
+        // Listening, but no answer in time.
+        let path = tempSocket()
+        let server = HookServer(path: path, replyTimeout: 0.3) { _, _ in }
+        try server.start()
+        defer { server.stop() }
+        let silent = try runScript(socket: path, input: json, cursor: true)
+        #expect(silent.status == 0 && silent.out == expected)
+        // Garbage in still gives Cursor something valid.
+        #expect(try runScript(socket: tempSocket(), input: "not json", cursor: true).out == "{}")
+    }
+
+    @Test func codexIsLabelledOnTheWayAndFallsBackSilently() throws {
+        let path = tempSocket()
+        let server = HookServer(path: path) { data, reply in
+            let e = HookEvent.parse(data)
+            reply(e?.source == .codex ? HookResponse.render(.deny("Nope"), for: e!) : nil)
+        }
+        try server.start()
+        defer { server.stop() }
+        let json = #"{"session_id":"x","hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"ls"}}"#
+        let answered = try runScript(socket: path, input: json, agent: "codex")
+        let obj = try #require(JSONSerialization.jsonObject(with: Data(answered.out.utf8)) as? [String: Any])
+        #expect(((obj["hookSpecificOutput"] as? [String: Any])?["decision"] as? [String: Any])?["behavior"] as? String == "deny")
+        // Without the Notch, Codex gets no output, so its own approval prompt appears as usual.
+        let missing = try runScript(socket: tempSocket(), input: json, agent: "codex")
+        #expect(missing.status == 0 && missing.out.isEmpty)
+        #expect(try runScript(socket: tempSocket(), input: "not json", agent: "codex").out.isEmpty)
+    }
+
+    @Test func antigravityIsToldItsEventAndAnswered() throws {
+        let path = tempSocket()
+        let server = HookServer(path: path) { data, reply in
+            let e = HookEvent.parse(data)
+            reply(e?.source == .antigravity && e?.isBlocking == true ? HookResponse.render(.allow, for: e!) : nil)
+        }
+        try server.start()
+        defer { server.stop() }
+        let json = #"{"conversationId":"g","toolCall":{"name":"run_command","args":{"CommandLine":"ls"}}}"#
+        #expect(try runScript(socket: path, input: json, agent: "antigravity", event: "PreToolUse").out
+                == #"{"decision":"auto_approve"}"#)
+    }
+
+    /// Antigravity treats silence as a refusal, so something valid always comes back, and never an approval.
+    @Test(arguments: [("PreToolUse", #"{"decision":"ask"}"#), ("Stop", #"{"decision":"stop"}"#),
+                      ("PostToolUse", "{}"), ("PreInvocation", "{}"), ("SessionStart", "{}")])
+    func antigravityFallsBackWhenNobodyAnswers(event: String, expected: String) throws {
+        for input in [#"{"conversationId":"g"}"#, "not json"] {
+            let result = try runScript(socket: tempSocket(), input: input, agent: "antigravity", event: event)
+            #expect(result.status == 0 && result.out == expected)
+        }
     }
 
     @Test func installerSnippetIsValidJSONWithAllEvents() throws {

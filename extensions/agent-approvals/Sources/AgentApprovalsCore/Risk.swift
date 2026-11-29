@@ -44,6 +44,8 @@ public enum RiskAssessor {
             if sensitivePaths.contains(where: { path.contains($0) }) { return .high }
             return event.toolName == "Read" ? .low : .medium
         }
+        // A tool from an MCP server can do anything the server can.
+        if event.toolName?.hasPrefix("MCP:") == true { return .medium }
         return .low
     }
 

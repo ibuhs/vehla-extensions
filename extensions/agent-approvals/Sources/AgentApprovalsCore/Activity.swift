@@ -8,14 +8,16 @@ public enum ActivityText {
         switch tool {
         case "Edit", "MultiEdit", "Write", "NotebookEdit": return "Editing \(file ?? "a file")"
         case "Read": return "Reading \(file ?? "a file")"
-        case "Bash":
+        case "Bash", "Shell":
             let line = (event.command ?? "").split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
             return line.isEmpty ? "Running a command" : "Running \(RiskAssessor.truncate(line, 70))"
         case "Grep", "Glob": return "Searching the project"
+        case "Delete": return "Deleting \(file ?? "a file")"
         case "Task", "Agent": return "Running a subagent"
         case "WebFetch", "WebSearch": return "Browsing the web"
         case "TodoWrite": return "Planning"
         default:
+            if tool.hasPrefix("MCP:") { return "Using \(tool.dropFirst(4))" }
             if tool.hasPrefix("mcp__"), let last = tool.components(separatedBy: "__").last, !last.isEmpty {
                 return "Using \(last.replacingOccurrences(of: "_", with: " "))"
             }

@@ -18,3 +18,8 @@ Browse Wallhaven from a tab in the Notch and set a wallpaper in one click.
 
 Your API key is sent only to `wallhaven.cc` as the `X-API-Key` header. Favorites, preferences and where you left off
 are stored in the extension's data folder.
+
+## Download
+**Download** on a wallpaper saves the full image as `wallhaven-<id>` without changing the desktop. The folder
+button beside it opens the macOS folder chooser; the choice is remembered (Downloads until you pick one). An
+existing file is not overwritten.

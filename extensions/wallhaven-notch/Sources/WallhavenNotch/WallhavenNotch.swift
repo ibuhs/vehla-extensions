@@ -24,6 +24,10 @@ final class WallhavenModel: ObservableObject {
     @Published var showingFavorites = false { didSet { saveSession() } }
     /// Sketchy and NSFW results need an API key, so the content filter only appears when one is set.
     @Published private(set) var hasAPIKey = false
+    @Published private(set) var downloading: Set<String> = []
+    /// The folder picked for downloads; nil means Downloads.
+    @Published private(set) var downloadFolderPath: String?
+    private var folderPanel: NSOpenPanel?
 
     /// What the grid shows: saved favorites, or the current search results.
     var visible: [Wallpaper] { showingFavorites ? favorites : wallpapers }
@@ -55,6 +59,7 @@ final class WallhavenModel: ObservableObject {
         var tier: Int?
         /// Only read: the earlier multi-select version saved a bit mask here.
         var purity: Int?
+        var downloadFolder: String?
     }
 
     private var favoritesURL: URL? { notch?.dataDirectory.appendingPathComponent("favorites.json") }
@@ -69,6 +74,7 @@ final class WallhavenModel: ObservableObject {
         if let url = prefsURL, let data = try? Data(contentsOf: url),
            let prefs = try? decoder.decode(Prefs.self, from: data) {
             query.minResolution = prefs.minResolution
+            downloadFolderPath = prefs.downloadFolder
             if let raw = prefs.tier, let tier = PurityTier(rawValue: raw) { query.tier = tier }
             else if let mask = prefs.purity, mask != 0 { query.tier = PurityTier(legacyMask: mask) }
         }
@@ -107,7 +113,8 @@ final class WallhavenModel: ObservableObject {
     }
 
     private func savePrefs() {
-        write(Prefs(minResolution: query.minResolution, tier: query.tier.rawValue, purity: nil), to: prefsURL)
+        write(Prefs(minResolution: query.minResolution, tier: query.tier.rawValue, purity: nil,
+                    downloadFolder: downloadFolderPath), to: prefsURL)
     }
 
     /// Picks the content tier (Regular, Sketchy or NSFW). Needs an API key; Regular is the default.
@@ -198,6 +205,8 @@ final class WallhavenModel: ObservableObject {
 
     func detach() {
         PreviewController.shared.close()
+        folderPanel?.cancel(nil)
+        folderPanel = nil
         releaseTask?.cancel()
         fullImages.removeAll()
         ThumbnailCache.shared.removeAll()
@@ -287,6 +296,69 @@ final class WallhavenModel: ObservableObject {
             } catch {
                 flash(error.localizedDescription)
                 notch.end("wallpaper")
+            }
+        }
+    }
+
+    var downloadFolder: URL { DownloadFolder.url(for: downloadFolderPath) }
+    var downloadFolderName: String { DownloadFolder.display(downloadFolder) }
+
+    /// The macOS folder chooser. It floats above the Notch, which may close behind it, so the tab is reopened
+    /// once a folder is picked.
+    func chooseDownloadFolder() {
+        if let folderPanel {
+            NSApp.activate(ignoringOtherApps: true)
+            folderPanel.makeKeyAndOrderFront(nil)
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = downloadFolder
+        panel.message = "Choose where Wallhaven downloads are saved"
+        panel.prompt = "Choose"
+        panel.level = .popUpMenu
+        folderPanel = panel
+        NSApp.activate(ignoringOtherApps: true)
+        panel.begin { [weak self] response in
+            MainActor.assumeIsolated {
+                guard let self, self.folderPanel === panel else { return }
+                self.folderPanel = nil
+                guard response == .OK, let url = panel.url else { return }
+                self.setDownloadFolder(url)
+                self.notch?.openTab("wallhaven")
+            }
+        }
+    }
+
+    func setDownloadFolder(_ url: URL) {
+        downloadFolderPath = url.standardizedFileURL.path
+        savePrefs()
+        flash("Downloads now go to \(downloadFolderName)")
+    }
+
+    /// Saves the full wallpaper to the chosen folder, without changing the desktop.
+    func download(_ wallpaper: Wallpaper) {
+        guard notch != nil, !downloading.contains(wallpaper.id) else { return }
+        let folder = downloadFolder
+        downloading.insert(wallpaper.id)
+        flash("Downloading…")
+        Task { [client] in
+            defer { downloading.remove(wallpaper.id) }
+            do {
+                let name = DownloadFolder.display(folder)
+                let target = try DownloadFolder.destination(for: wallpaper, in: folder)
+                if target.exists { flash("Already in \(name)"); return }
+                let temporary = try await client.downloadImage(from: wallpaper.path)
+                defer { try? FileManager.default.removeItem(at: temporary) }
+                guard ImageDecoder.isImage(temporary) else { throw WallhavenError.notAnImage }
+                do { try FileManager.default.moveItem(at: temporary, to: target.file) }
+                catch { throw DownloadFolder.FolderError.cannotUse(name) }
+                flash("Saved to \(name)")
+            } catch {
+                flash(error.localizedDescription)
             }
         }
     }
@@ -634,8 +706,19 @@ struct DetailView: View {
                         .font(.system(size: 10)).foregroundStyle(.white.opacity(0.55))
                 }
                 Spacer(minLength: 0)
-                Button("Set as Wallpaper") { model.setDesktop(wallpaper) }
-                    .buttonStyle(PillButtonStyle(prominent: true))
+                HStack(spacing: 6) {
+                    Button("Set as Wallpaper") { model.setDesktop(wallpaper) }
+                        .buttonStyle(PillButtonStyle(prominent: true))
+                    Button("Download") { model.download(wallpaper) }
+                        .buttonStyle(PillButtonStyle())
+                        .disabled(model.downloading.contains(wallpaper.id))
+                        .help("Save to \(model.downloadFolderName) without changing the desktop")
+                    RoundIconButton(systemImage: "folder",
+                                    help: "Downloads go to \(model.downloadFolderName). Click to choose another folder.") {
+                        model.chooseDownloadFolder()
+                    }
+                }
+                .fixedSize()
                 HStack(spacing: 6) {
                     Button {
                         model.toggleFavorite(wallpaper)
@@ -648,8 +731,10 @@ struct DetailView: View {
                     Button("Open") { model.openOnWeb(wallpaper) }.buttonStyle(PillButtonStyle())
                     Button("Copy Link") { model.copyLink(wallpaper) }.buttonStyle(PillButtonStyle())
                 }
-                Text(model.statusMessage ?? "Press Space for a large preview")
+                Text(model.statusMessage ?? "Saves to \(model.downloadFolderName) · Space for large preview")
                     .font(.system(size: 10)).foregroundStyle(.white.opacity(model.statusMessage == nil ? 0.4 : 0.7))
+                    .lineLimit(2).truncationMode(.middle)
+                    .help(model.statusMessage ?? "")
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }

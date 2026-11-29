@@ -47,6 +47,7 @@ struct AgentsTabView: View {
     }
 
     private var activeCount: Int { model.sessions.count }
+    private var anyConnected: Bool { model.connected.values.contains(true) }
 
     // MARK: Content
 
@@ -69,10 +70,10 @@ struct AgentsTabView: View {
     private var emptyState: some View {
         VStack(spacing: 8) {
             NKEmptyState("terminal", title: "No agents running",
-                         message: model.scriptInstalled ? "Start Claude Code and it will appear here."
-                                                        : "Install the hooks to monitor agents and approve requests.")
-            if !model.scriptInstalled {
-                Button("Set up hooks") { showingSetup = true }.buttonStyle(NKPillButtonStyle(.primary))
+                         message: anyConnected ? "Start a connected agent and it will appear here."
+                                              : "Connect an agent to monitor it and approve its requests.")
+            if !anyConnected {
+                Button("Set up") { showingSetup = true }.buttonStyle(NKPillButtonStyle(.primary))
             }
         }
     }
@@ -90,6 +91,7 @@ private struct SessionRow: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(session.project).font(.system(size: 14, weight: .semibold)).lineLimit(1)
+                    if session.source != .claude { NKChip(session.source.name, tone: .neutral) }
                     if !ended { NKChip(statusText, tone: statusTone) }
                     if let model = session.model { NKChip(Format.model(model), tone: modelTone(model)) }
                     if let branch = session.branch {
@@ -207,6 +209,7 @@ private struct ApprovalCard: View {
                 Text(item.summary.risk.label).font(NK.Font.label).foregroundStyle(riskColor)
                 Text("·").foregroundStyle(NK.Palette.tertiary)
                 Text(item.event.project).font(NK.Font.label).foregroundStyle(NK.Palette.secondary)
+                if item.event.source != .claude { NKChip(item.event.source.name, tone: .neutral) }
                 Spacer(minLength: 0)
                 if more > 0 { Text("+\(more) more").font(NK.Font.caption).foregroundStyle(NK.Palette.tertiary) }
             }
@@ -248,38 +251,54 @@ private struct SetupView: View {
     @ObservedObject var model: ApprovalsModel
 
     var body: some View {
+        // The agents and the notes don't fit the Notch's height at once.
+        ScrollView(.vertical, showsIndicators: false) { rows }
+            .onAppear { model.refreshConnections() }
+    }
+
+    private var rows: some View {
         VStack(alignment: .leading, spacing: 8) {
-            step(1, "Install the hook script", done: model.scriptInstalled) {
-                Button(model.scriptInstalled ? "Reinstall" : "Install") { model.installScript() }
-                    .buttonStyle(NKPillButtonStyle(model.scriptInstalled ? .secondary : .primary))
-            }
-            step(2, "Add the hooks to ~/.claude/settings.json", done: false) {
-                Button("Copy settings") { model.copySnippet() }.buttonStyle(NKPillButtonStyle(.primary))
+            ForEach(HookSetup.Agent.allCases, id: \.self) { agent in
+                if agent.isPresent || model.connected[agent] == true { row(agent) }
             }
             HStack(spacing: 6) {
                 Circle().fill(model.serverError == nil ? NK.Palette.success : NK.Palette.danger).frame(width: 7, height: 7)
                 Text(model.serverError ?? "Listening for agents").font(NK.Font.caption)
                     .foregroundStyle(NK.Palette.secondary)
             }
-            Text("If the Notch is off or you don't answer, Claude Code asks as usual.")
-                .font(NK.Font.caption).foregroundStyle(NK.Palette.tertiary)
+            Text("Set up adds only these hooks and keeps a copy of the file first. If the Notch is off or you don't answer, the agent asks as usual.")
+                .font(NK.Font.caption).foregroundStyle(NK.Palette.tertiary).lineLimit(2)
         }
     }
 
-    private func step<Action: View>(_ n: Int, _ title: String, done: Bool,
-                                    @ViewBuilder action: () -> Action) -> some View {
-        HStack(spacing: 10) {
+    private func row(_ agent: HookSetup.Agent) -> some View {
+        let on = model.connected[agent] == true
+        return HStack(spacing: 10) {
             ZStack {
-                Circle().fill(done ? NK.Palette.success : NK.Palette.surfaceRaised).frame(width: 20, height: 20)
-                if done {
-                    Image(systemName: "checkmark").font(.system(size: 9, weight: .bold))
-                } else {
-                    Text("\(n)").font(NK.Font.caption)
+                Circle().fill(on ? NK.Palette.success : NK.Palette.surfaceRaised).frame(width: 20, height: 20)
+                Image(systemName: on ? "checkmark" : "link").font(.system(size: 9, weight: .bold))
+            }
+            VStack(alignment: .leading, spacing: 1) {
+                Text(agent.name).font(NK.Font.body)
+                Text(on ? (agent == .codex ? "Connected · trust once in Codex's /hooks" : "Connected")
+                        : (agent.settingsPath as NSString).abbreviatingWithTildeInPath)
+                    .font(NK.Font.caption).foregroundStyle(NK.Palette.tertiary).lineLimit(1)
+            }
+            Spacer(minLength: 0)
+            NKIconButton("doc.on.doc", help: "Copy the hooks to add them yourself", size: 22) {
+                switch agent {
+                case .claude: model.copySnippet()
+                case .cursor: model.copyCursorSnippet()
+                case .codex: model.copyCodexSnippet()
+                case .antigravity: model.copyAntigravitySnippet()
                 }
             }
-            Text(title).font(NK.Font.body).lineLimit(1)
-            Spacer(minLength: 0)
-            action()
+            if on {
+                Button("Remove") { model.disconnect(agent) }.buttonStyle(NKPillButtonStyle(.secondary))
+            } else {
+                Button("Set up") { model.connect(agent) }.buttonStyle(NKPillButtonStyle(.primary))
+            }
         }
+        .disabled(model.setupBusy)
     }
 }
