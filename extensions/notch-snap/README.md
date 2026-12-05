@@ -6,13 +6,35 @@ bright rim; flared top corners, 35 pt bottom corners, the handle bar) grows out 
 bottom), **Quarters** (in screen order), **Thirds** (and two thirds beneath) and **Fill** (full screen, centred). Let go over one and the window moves there; let
 go anywhere else and nothing happens. There is no tab: nothing appears until you drag a window up.
 
+## Several displays
+- Works on every display, the MacBook's own and external ones: the panel hangs from the top of whichever display
+  the pointer is on, sized to that display's Notch or menu bar and kept inside its edges.
+- Carry a window from one display to another and the panel follows: it closes on the old display and opens
+  under the new one's Notch in the same drag, without a new click.
+- When another display sits directly above, the pointer passes under the Notch on its way up, so there the panel
+  waits for it to rest a moment before opening.
+- Layouts fill the part of the display windows can use. Some displays report their full height as usable while
+  macOS keeps windows below a menu bar there; Notch Snap notices the first time and lays out below it.
+
 ## Smoothness
-- The panel is built and drawn when Vehla starts, so opening it never waits on building views.
+- A panel for each kind of display is built a second after Vehla starts, so opening one never waits on building
+  views. When displays change, they're rebuilt once things settle, never during a drag.
 - Opening and closing animate a mask in Core Animation (a spring out of the Notch's own shape, a quick ease
   back in), which the system compositor runs: a busy main thread can't make it stutter.
-- Each mouse movement costs about half a microsecond on the main thread; finding the grabbed window and moving
-  it happen on a background queue, so a slow app can't hold up Vehla.
+- On the main thread, opening takes about 1 ms and each mouse movement about 4 µs. Finding the grabbed window and
+  moving it happen on a background queue, each Accessibility call limited to a quarter of a second, so an app
+  that has stopped responding can't hold up Vehla. Older lookups are dropped rather than queued behind it.
 - Between drags it does nothing: no timers, only a mouse-button monitor.
+
+## Never stuck
+- While a window is carried, the mouse button is checked ten times a second. If the release never reaches Notch
+  Snap (it went to Vehla itself, Mission Control, or a drag macOS cancelled), the drag ends and the panel closes.
+- After a drop the window is watched for about a second. If macOS's own "drag to the menu bar to fill" or the app
+  moves it again, the layout is put back. Grabbing the window again stops this at once.
+- When a window can't go where it was dropped, a short notice says why: the app needs a bigger window (it's
+  placed as close as it goes, against the same edges and on screen), the app isn't responding, or the window
+  can't be moved. Windows that can't be resized are moved to the layout's edge at their own size.
+- If Accessibility is turned off or reset (macOS sometimes does after an update), Notch Snap asks again.
 
 ## Glass
 AppKit's public glass styles are all frosted. The clear, refracting look Vehla's Notch has comes from an
@@ -21,17 +43,18 @@ is checked before use, so if a macOS update changes them the panel falls back to
 Before macOS 26 it uses a frosted blur.
 
 ## Needs
-**Accessibility** for Vehla (moving another app's windows). Notch Snap asks once when it starts.
+**Accessibility** for Vehla (moving another app's windows). Notch Snap asks when it starts, and again if access is lost.
 
 ## Notes
 - Only a window that actually moves opens the panel, so dragging a tab or a toolbar button doesn't.
 - Full-screen windows and Vehla's own windows are left alone; some apps refuse certain sizes.
-- macOS's own **Drag windows to screen edges to tile** may also react near the top edge. Notch Snap applies its
-  layout just after macOS and checks it once, so it wins; turn the macOS option off (System Settings > Desktop &
-  Dock) if you see both.
+- macOS's own **Drag windows to menu bar to fill screen** reacts at the same place. Notch Snap puts its layout back
+  after macOS's, so it wins, but you may see the window flash full size first; turn the macOS option off (System
+  Settings > Desktop & Dock > Windows) to avoid that.
 - Holding a dragged window against the very top edge can open Mission Control.
 - After reinstalling, quit and reopen Vehla: it keeps running the old code until then.
 
 ## Develop
-`swift test` covers the layouts, coordinate flipping, the picker's hit areas and the drag logic.
+`swift test` covers the layouts, coordinate flipping on displays above, below and beside the main one, the
+picker's hit areas and placement, fitting windows with a minimum size, and the drag logic across displays.
 `./build.sh` builds `dist/Notch Snap`.

@@ -80,9 +80,10 @@ public struct PickerGeometry: Equatable, Sendable {
         return out
     }
 
-    /// The panel on a screen: centred, hanging from the top edge.
+    /// The panel on a screen: centred, hanging from the top edge, and never past the screen's sides.
     public func frame(on screen: CGRect) -> CGRect {
-        CGRect(x: (screen.midX - size.width / 2).rounded(), y: screen.maxY - size.height, width: size.width, height: size.height)
+        let x = min(max((screen.midX - size.width / 2).rounded(), screen.minX), max(screen.minX, screen.maxX - size.width))
+        return CGRect(x: x, y: screen.maxY - size.height, width: size.width, height: size.height)
     }
 
     /// The choice under a point in screen coordinates. Boxes are a little forgiving at their edges.
@@ -123,9 +124,62 @@ public struct DragTracker: Equatable, Sendable {
         return .none
     }
 
+    /// The pointer crossed onto another screen with the window: the picker on the old screen closes, but the drag
+    /// goes on, so it can open again under the new screen's Notch.
+    public mutating func screenChanged() { isOpen = false }
+
     public mutating func up() -> Bool {
         let wasOpen = isOpen
         self = DragTracker()
         return wasOpen
+    }
+}
+
+/// Which screen a point is on. The pointer can sit exactly on a screen's top edge (where the picker opens), which
+/// a plain `contains` leaves out, so edges count and a point just outside every screen goes to the nearest one.
+public enum ScreenFinder {
+    public static func index(of point: CGPoint, in frames: [CGRect]) -> Int? {
+        if let i = frames.firstIndex(where: { point.x >= $0.minX && point.x < $0.maxX && point.y >= $0.minY && point.y <= $0.maxY }) {
+            return i
+        }
+        let near = frames.enumerated().map { ($0.offset, distance(point, $0.element)) }.min { $0.1 < $1.1 }
+        guard let near, near.1 <= 4 else { return nil }
+        return near.0
+    }
+
+    /// Whether another screen sits right above `area` of `screen`, so the pointer can carry on upwards through it.
+    public static func hasScreenAbove(_ area: CGRect, of screen: CGRect, in frames: [CGRect]) -> Bool {
+        let strip = CGRect(x: area.minX, y: screen.maxY, width: area.width, height: 2)
+        return frames.contains { $0 != screen && $0.intersects(strip) }
+    }
+
+    private static func distance(_ p: CGPoint, _ r: CGRect) -> CGFloat {
+        let dx = max(r.minX - p.x, 0, p.x - r.maxX), dy = max(r.minY - p.y, 0, p.y - r.maxY)
+        return hypot(dx, dy)
+    }
+}
+
+/// Where a window goes when it won't take the size asked for (most apps have a minimum size): kept against the
+/// same screen edges as the layout and inside the usable area, instead of hanging off the screen. Works in either
+/// coordinate system, as long as all three rectangles use the same one.
+public enum SnapFit {
+    public static func place(_ size: CGSize, target: CGRect, visible: CGRect) -> CGRect {
+        func axis(_ length: CGFloat, _ lo: CGFloat, _ hi: CGFloat, _ vlo: CGFloat, _ vhi: CGFloat) -> CGFloat {
+            let start: CGFloat
+            if abs(lo - vlo) < 1, abs(hi - vhi) >= 1 { start = vlo }
+            else if abs(hi - vhi) < 1, abs(lo - vlo) >= 1 { start = vhi - length }
+            else { start = (lo + hi) / 2 - length / 2 }
+            // Inside the usable area when it fits; otherwise from its top or left edge.
+            return length >= vhi - vlo ? vlo : min(max(start, vlo), vhi - length)
+        }
+        return CGRect(x: axis(size.width, target.minX, target.maxX, visible.minX, visible.maxX).rounded(),
+                      y: axis(size.height, target.minY, target.maxY, visible.minY, visible.maxY).rounded(),
+                      width: size.width, height: size.height)
+    }
+
+    /// Two frames the same to within a point or two (apps round sizes to their own steps).
+    public static func close(_ a: CGRect, _ b: CGRect, within slack: CGFloat = 2) -> Bool {
+        abs(a.minX - b.minX) <= slack && abs(a.minY - b.minY) <= slack
+            && abs(a.width - b.width) <= slack && abs(a.height - b.height) <= slack
     }
 }

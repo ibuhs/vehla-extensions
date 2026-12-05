@@ -2,7 +2,7 @@
   "apiVersion": 4,
   "id": "com.michaelwiseman.vehla.notch-snap",
   "name": "Notch Snap",
-  "version": "1.4.1",
+  "version": "1.5.0",
   "description": "Drag a window under the Notch and drop it on a layout: halves, thirds, quarters, full screen or centred. Nothing appears until you do.",
   "author": "Michael Wiseman",
   "runtime": "notch",
@@ -13,7 +13,8 @@
   "notch": {
     "background": true,
     "activities": [
-      { "id": "access", "title": "Accessibility needed" }
+      { "id": "access", "title": "Accessibility needed" },
+      { "id": "notice", "title": "Window couldn't snap" }
     ]
   }
 }

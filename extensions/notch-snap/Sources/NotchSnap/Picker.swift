@@ -168,9 +168,9 @@ final class PickerPanel {
     }
 
     /// Builds and draws the panel ahead of time, off screen, so the first drag doesn't wait for it.
-    func warmUp(on screen: NSScreen) {
+    func warmUp(on screen: NSScreen, geometry: PickerGeometry) {
         guard panel == nil else { return }
-        let panel = prepare(for: screen, geometry: PickerGeometry(notchHeight: Self.notchHeight(of: screen)))
+        let panel = prepare(for: screen, geometry: geometry)
         panel.alphaValue = 0
         panel.orderFrontRegardless()
         panel.contentView?.layoutSubtreeIfNeeded()

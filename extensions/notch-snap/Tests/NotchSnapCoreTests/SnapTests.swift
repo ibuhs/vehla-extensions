@@ -115,3 +115,102 @@ import Testing
         #expect(!again)
     }
 }
+
+@Suite struct DisplayTests {
+    // A MacBook (main) with an external display above it, one to its left, and a portrait one to its right.
+    let macbook = CGRect(x: 0, y: 0, width: 1512, height: 982)
+    let above = CGRect(x: -200, y: 982, width: 2560, height: 1440)
+    let left = CGRect(x: -1920, y: -300, width: 1920, height: 1080)
+    let right = CGRect(x: 1512, y: -500, width: 1440, height: 1400)
+    var screens: [CGRect] { [macbook, above, left, right] }
+
+    @Test func pointsOnATopEdgeBelongToThatScreen() {
+        #expect(ScreenFinder.index(of: CGPoint(x: 700, y: 982), in: [macbook]) == 0)
+        #expect(ScreenFinder.index(of: CGPoint(x: 2000, y: 900), in: screens) == 3)
+        #expect(ScreenFinder.index(of: CGPoint(x: -100, y: 2422), in: screens) == 1)
+        #expect(ScreenFinder.index(of: CGPoint(x: -1000, y: 500), in: screens) == 2)
+        // Just outside every screen: the nearest, within a few points.
+        #expect(ScreenFinder.index(of: CGPoint(x: 700, y: 984), in: [macbook]) == 0)
+        #expect(ScreenFinder.index(of: CGPoint(x: 700, y: 1100), in: [macbook]) == nil)
+    }
+
+    @Test func knowsWhenAnotherScreenIsAbove() {
+        let geometry = PickerGeometry(notchHeight: 37)
+        #expect(ScreenFinder.hasScreenAbove(geometry.trigger(on: macbook), of: macbook, in: screens))
+        #expect(!ScreenFinder.hasScreenAbove(geometry.trigger(on: macbook), of: macbook, in: [macbook, left, right]))
+        #expect(!ScreenFinder.hasScreenAbove(geometry.trigger(on: above), of: above, in: screens))
+    }
+
+    @Test func pickerStaysOnAnyScreen() {
+        let geometry = PickerGeometry(notchHeight: 24)
+        for screen in screens + [CGRect(x: 0, y: 0, width: 500, height: 400), CGRect(x: -800, y: 0, width: 600, height: 400)] {
+            let frame = geometry.frame(on: screen)
+            #expect(frame.maxY == screen.maxY)
+            #expect(frame.minX >= screen.minX)
+            if screen.width >= frame.width { #expect(frame.maxX <= screen.maxX) }
+        }
+        // Centred when it fits.
+        let frame = geometry.frame(on: left)
+        #expect(abs(frame.midX - left.midX) <= 1)
+    }
+
+    @Test func accessibilityCoordinatesOnEveryScreen() {
+        // Accessibility counts down from the main screen's top, so a screen above has negative y.
+        let main = macbook.height
+        let top = Flip.toAX(SnapLayout.topHalf.frame(in: above, current: .zero), mainHeight: main)
+        #expect(top.minY == -1440 && top.minX == -200)
+        let low = Flip.toAX(SnapLayout.bottomHalf.frame(in: right, current: .zero), mainHeight: main)
+        #expect(low.maxY == main + 500)
+        for screen in screens {
+            let ax = Flip.toAX(screen, mainHeight: main)
+            #expect(Flip.fromAX(ax, mainHeight: main) == screen)
+        }
+    }
+
+    @Test func dragCarriesOnAcrossScreens() {
+        var tracker = DragTracker()
+        let geometry = PickerGeometry(notchHeight: 37)
+        tracker.down(at: CGPoint(x: 700, y: 600))
+        tracker.grabbedWindow()
+        // Passing the MacBook's Notch on the way up to the display above.
+        let trigger = geometry.trigger(on: macbook)
+        #expect(tracker.moved(to: CGPoint(x: 756, y: 970), trigger: trigger, keepOpen: geometry.keepOpen(geometry.frame(on: macbook))) == .open)
+        tracker.screenChanged()
+        #expect(!tracker.isOpen && tracker.onTitleBar && tracker.start != nil)
+        // Under the top display's Notch it opens again, without a new click.
+        let topTrigger = geometry.trigger(on: above)
+        #expect(tracker.moved(to: CGPoint(x: above.midX, y: above.maxY - 10), trigger: topTrigger,
+                              keepOpen: geometry.keepOpen(geometry.frame(on: above))) == .open)
+    }
+}
+
+@Suite struct FitTests {
+    // Accessibility-style coordinates: y grows downwards; a 37pt menu bar.
+    let visible = CGRect(x: 0, y: 37, width: 1512, height: 945)
+
+    @Test func tooBigForTheLayoutStaysAgainstItsEdges() {
+        let right = CGRect(x: 1008, y: 37, width: 504, height: 945)   // right third
+        let placed = SnapFit.place(CGSize(width: 700, height: 945), target: right, visible: visible)
+        #expect(placed.maxX == visible.maxX && placed.minY == 37)
+        let topLeft = CGRect(x: 0, y: 37, width: 756, height: 472)
+        let tl = SnapFit.place(CGSize(width: 900, height: 600), target: topLeft, visible: visible)
+        #expect(tl.minX == 0 && tl.minY == 37)
+        let bottomRight = CGRect(x: 756, y: 509, width: 756, height: 473)
+        let br = SnapFit.place(CGSize(width: 900, height: 600), target: bottomRight, visible: visible)
+        #expect(br.maxX == visible.maxX && br.maxY == visible.maxY)
+    }
+
+    @Test func middleLayoutsStayCentredAndOnScreen() {
+        let center = CGRect(x: 504, y: 37, width: 504, height: 945)
+        let placed = SnapFit.place(CGSize(width: 800, height: 945), target: center, visible: visible)
+        #expect(abs(placed.midX - center.midX) <= 1 && visible.contains(placed))
+        // Bigger than the whole screen: starts at its top left rather than off screen.
+        let huge = SnapFit.place(CGSize(width: 2000, height: 1200), target: center, visible: visible)
+        #expect(huge.origin == CGPoint(x: 0, y: 37))
+    }
+
+    @Test func closeAllowsRounding() {
+        #expect(SnapFit.close(CGRect(x: 0, y: 0, width: 100, height: 100), CGRect(x: 1, y: 2, width: 101, height: 98)))
+        #expect(!SnapFit.close(CGRect(x: 0, y: 0, width: 100, height: 100), CGRect(x: 0, y: 0, width: 110, height: 100)))
+    }
+}
