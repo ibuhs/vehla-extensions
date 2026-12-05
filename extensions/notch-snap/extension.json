@@ -1,0 +1,19 @@
+{
+  "apiVersion": 4,
+  "id": "com.michaelwiseman.vehla.notch-snap",
+  "name": "Notch Snap",
+  "version": "1.4.1",
+  "description": "Drag a window under the Notch and drop it on a layout: halves, thirds, quarters, full screen or centred. Nothing appears until you do.",
+  "author": "Michael Wiseman",
+  "runtime": "notch",
+  "entrypoint": "bin/NotchSnap.bundle",
+  "capabilities": [
+    "persistentStorage"
+  ],
+  "notch": {
+    "background": true,
+    "activities": [
+      { "id": "access", "title": "Accessibility needed" }
+    ]
+  }
+}
