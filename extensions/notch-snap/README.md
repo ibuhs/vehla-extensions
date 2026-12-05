@@ -21,9 +21,14 @@ go anywhere else and nothing happens. There is no tab: nothing appears until you
   views. When displays change, they're rebuilt once things settle, never during a drag.
 - Opening and closing animate a mask in Core Animation (a spring out of the Notch's own shape, a quick ease
   back in), which the system compositor runs: a busy main thread can't make it stutter.
-- On the main thread, opening takes about 1 ms and each mouse movement about 4 µs. Finding the grabbed window and
-  moving it happen on a background queue, each Accessibility call limited to a quarter of a second, so an app
-  that has stopped responding can't hold up Vehla. Older lookups are dropped rather than queued behind it.
+- On the main thread, opening takes about 1 ms and each mouse movement about 4 µs.
+- Which window you grabbed, and whether it's moving, comes from the window server, which answers in under a
+  millisecond whatever the app is doing. So the panel opens even when the app is busy, for example still
+  redrawing after the last snap, and you can grab a window again straight after dropping it.
+- The app itself is only asked after the drop, on a background queue, with a time limit on each call, so an app
+  that has stopped responding can't hold up Vehla.
+- If the window hasn't started moving when the pointer reaches the Notch, the next movement tries again.
+- The area that opens the panel is as wide as the panel, so it's easy to hit on a wide display.
 - Between drags it does nothing: no timers, only a mouse-button monitor.
 
 ## Never stuck

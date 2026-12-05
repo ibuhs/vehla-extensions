@@ -214,3 +214,24 @@ import Testing
         #expect(!SnapFit.close(CGRect(x: 0, y: 0, width: 100, height: 100), CGRect(x: 0, y: 0, width: 110, height: 100)))
     }
 }
+
+@Suite struct RetryTests {
+    @Test func aFailedOpenIsTriedAgainOnTheNextMovement() {
+        let trigger = CGRect(x: 600, y: 900, width: 554, height: 82)
+        let keep = CGRect(x: 560, y: 760, width: 634, height: 263)
+        var t = DragTracker()
+        t.down(at: CGPoint(x: 700, y: 500)); t.grabbedWindow()
+        #expect(t.moved(to: CGPoint(x: 700, y: 950), trigger: trigger, keepOpen: keep) == .open)
+        // The window hadn't moved yet when it was checked.
+        t.openFailed()
+        #expect(t.moved(to: CGPoint(x: 702, y: 952), trigger: trigger, keepOpen: keep) == .open)
+    }
+
+    @Test func triggerSpansThePanelOnAWideDisplay() {
+        let ultrawide = CGRect(x: -876, y: -1440, width: 3440, height: 1440)
+        let geometry = PickerGeometry(notchHeight: 30)
+        let trigger = geometry.trigger(on: ultrawide)
+        #expect(trigger.width == geometry.size.width)
+        #expect(abs(trigger.midX - ultrawide.midX) < 1 && trigger.maxY == ultrawide.maxY)
+    }
+}

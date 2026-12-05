@@ -239,7 +239,7 @@
         "apiVersion": 4,
         "id": "com.michaelwiseman.vehla.notch-snap",
         "name": "Notch Snap",
-        "version": "1.5.0",
+        "version": "1.5.1",
         "description": "Drag a window under the Notch and drop it on a layout: halves, thirds, quarters, full screen or centred. Nothing appears until you do.",
         "author": "Michael Wiseman",
         "runtime": "notch",
@@ -261,8 +261,8 @@
           ]
         }
       },
-      "archiveURL": "https://raw.githubusercontent.com/ibuhs/vehla-extensions/main/packages/notch-snap-1.5.0.zip",
-      "sha256": "9d4e4362622f173e45cd9e87aa59ba5110be7ff3c61f729d2ada1e73bd256107",
+      "archiveURL": "https://raw.githubusercontent.com/ibuhs/vehla-extensions/main/packages/notch-snap-1.5.1.zip",
+      "sha256": "984cadfb9d9758a7a1de43b65106eca5c02e9e8c9f7b8e168e3a82e9a21d64fa",
       "archiveRoot": "notch-snap",
       "publisher": {
         "id": "com.ibuhs.publisher",
@@ -270,7 +270,7 @@
         "keyID": "release-2026-07",
         "publicKey": "PiJ1hO4qXMtj59USYH3BHV6M1DZrAqRdEgxQgAFJQdk="
       },
-      "signature": "igYJusFRNdSxcupVwSqkWwGNC+Mr+nc98SwW4Cw6VMNmSu4KkNNcu04RpSET1HjO8XjzZ0TWvBrap0WXW607CA=="
+      "signature": "fZ4qRjc/oKbUlIZZDneLI0sKy/nm2AjK7lxtdxCbBhXnkbWvHddOMPj6YO6ySlubw9SIJAoCHaI0khp8thzVAg=="
     },
     {
       "manifest": {

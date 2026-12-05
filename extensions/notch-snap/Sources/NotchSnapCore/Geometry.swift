@@ -95,7 +95,8 @@ public struct PickerGeometry: Equatable, Sendable {
 
     /// Where carrying a window opens the picker: near the top of the screen, below the camera.
     public func trigger(on screen: CGRect) -> CGRect {
-        let width = min(size.width, 360)
+        // As wide as the panel, so the pointer doesn't have to find a narrow spot on a wide display.
+        let width = size.width
         return CGRect(x: screen.midX - width / 2, y: screen.maxY - notchHeight - 28, width: width, height: notchHeight + 28)
     }
 
@@ -127,6 +128,10 @@ public struct DragTracker: Equatable, Sendable {
     /// The pointer crossed onto another screen with the window: the picker on the old screen closes, but the drag
     /// goes on, so it can open again under the new screen's Notch.
     public mutating func screenChanged() { isOpen = false }
+
+    /// Opening didn't happen (the window hadn't moved yet, or the pointer was only passing): try again on the next
+    /// movement instead of waiting for the pointer to leave and come back.
+    public mutating func openFailed() { isOpen = false }
 
     public mutating func up() -> Bool {
         let wasOpen = isOpen

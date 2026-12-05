@@ -5,7 +5,8 @@ import VehlaNotchSDK
 /// Watches for a window being dragged under the Notch, shows the picker, and moves the window when it's dropped on
 /// a choice. Between drags it does nothing at all.
 ///
-/// Everything here is quick main-thread bookkeeping; every call that talks to another app runs on `Windows.queue`.
+/// Everything here is quick main-thread bookkeeping. Window server questions run on `Windows.server`; anything
+/// that talks to another app runs on `Windows.queue`, and only after the drop.
 @MainActor
 final class SnapModel {
     private var notch: VehlaNotch?
@@ -18,7 +19,7 @@ final class SnapModel {
     private var picker: PickerPanel?
 
     private var tracker = DragTracker()
-    private var grabbed: WindowRef?
+    private var grabbed: Grab?
     private var drag = 0
     private var screenFrame: CGRect?
     private var geometry: PickerGeometry?
@@ -115,10 +116,11 @@ final class SnapModel {
         drag = id
         guard let main = NSScreen.screens.first?.frame.height else { return }
         let axPoint = Flip.pointToAX(point, mainHeight: main)
-        // Looked up in the background: some apps answer slowly, and the drag mustn't wait for them.
-        Windows.queue.async { [weak self] in
-            guard Windows.isLatest(id), AXIsProcessTrusted() else { return }
-            let window = Windows.titleBarWindow(at: axPoint)
+        // Asked of the window server, off the main thread. It answers in a millisecond or two whatever the app is
+        // doing, so the picker is ready long before the window reaches the Notch.
+        Windows.server.async { [weak self] in
+            guard Windows.isLatest(id) else { return }
+            let window = Windows.grab(at: axPoint)
             onMain { [weak self] in
                 guard let self, self.drag == id, self.tracker.start != nil, let window else { return }
                 self.grabbed = window
@@ -151,7 +153,8 @@ final class SnapModel {
             let passing = ScreenFinder.hasScreenAbove(trigger, of: screen.frame, in: NSScreen.screens.map(\.frame))
             let frame = screen.frame
             schedule(&pendingOpen, after: passing ? 0.18 : 0) { model in
-                guard model.tracker.isOpen, !passing || trigger.contains(NSEvent.mouseLocation) else { return }
+                guard model.tracker.isOpen else { return }
+                guard !passing || trigger.contains(NSEvent.mouseLocation) else { model.tracker.openFailed(); return }
                 model.openIfMoved(on: frame, geometry: geometry)
             }
         case .close:
@@ -165,18 +168,21 @@ final class SnapModel {
     /// Only for a window that really moved: dragging the title bar of something that doesn't move (a tab, a
     /// toolbar button) shouldn't open anything.
     private func openIfMoved(on screenFrame: CGRect, geometry: PickerGeometry) {
-        guard let window = grabbed, !verifying, let picker else { return }
+        guard let window = grabbed, let picker else { tracker.openFailed(); return }
+        guard !verifying else { return }   // the check in flight decides
         verifying = true
         let id = drag, frame = screenFrame
-        let ref = UncheckedElement(window.element)
-        Windows.queue.async { [weak self] in
-            let now = Windows.frame(of: ref.element)
+        Windows.server.async { [weak self] in
+            let now = Windows.bounds(of: window.id)
             onMain { [weak self] in
                 guard let self else { return }
                 self.verifying = false
-                guard self.drag == id, self.tracker.isOpen, self.picker === picker, self.screenFrame == frame,
-                      let now, now.origin != window.frame.origin,
-                      let screen = NSScreen.screens.first(where: { $0.frame == frame }) else { return }
+                guard self.drag == id, self.tracker.isOpen, self.picker === picker, self.screenFrame == frame else { return }
+                // Not moved (yet): the next movement under the Notch tries again.
+                guard let now, now.origin != window.bounds.origin,
+                      let screen = NSScreen.screens.first(where: { $0.frame == frame }) else {
+                    self.tracker.openFailed(); return
+                }
                 picker.state.allowed = Windows.allowed
                 picker.show(on: screen, geometry: geometry)
                 picker.hover(geometry.layout(at: NSEvent.mouseLocation, panel: picker.frame))
@@ -232,10 +238,10 @@ final class SnapModel {
 
     // MARK: Moving the window
 
-    private func snap(_ window: WindowRef, to layout: SnapLayout, on screen: NSScreen) {
+    private func snap(_ window: Grab, to layout: SnapLayout, on screen: NSScreen) {
         guard let main = NSScreen.screens.first?.frame.height else { return }
         let area = Flip.toAX(screen.visibleFrame, mainHeight: main)
-        let size = window.frame.size
+        let size = window.bounds.size
         let app = NSRunningApplication(processIdentifier: window.pid)?.localizedName ?? "The app"
         Windows.snap(window, visible: area, drag: drag, layout: { usable in
             Flip.toAX(layout.frame(in: Flip.fromAX(usable, mainHeight: main), current: size), mainHeight: main)

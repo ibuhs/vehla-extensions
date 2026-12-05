@@ -3,6 +3,15 @@ import ApplicationServices
 import NotchSnapCore
 import os
 
+/// The window being dragged, as the window server sees it. Found without asking the app anything, so it's known
+/// at once even when the app is busy (for example still redrawing after the last snap).
+struct Grab: Sendable, Equatable {
+    let id: CGWindowID
+    let pid: pid_t
+    /// In top-left coordinates (the window server's and Accessibility's), when the mouse went down.
+    let bounds: CGRect
+}
+
 /// A window owned by another app, reached through Accessibility. Only ever used on `Windows.queue`.
 struct WindowRef: @unchecked Sendable {
     let element: AXUIElement
@@ -24,15 +33,19 @@ enum SnapResult: Error, Sendable, Equatable {
     case noAccess
 }
 
-/// Finding and moving windows. Every Accessibility call can wait on another app, so all of them run on one
-/// background queue and never on Vehla's main thread, each with a short time limit of its own.
+/// Finding and moving windows. Spotting the dragged window and checking that it moves only ask the window server,
+/// which always answers at once; that is all opening the picker needs. Talking to the app (Accessibility) happens
+/// only after the drop, on a background queue, never on Vehla's main thread.
 enum Windows {
-    static let queue = DispatchQueue(label: "notch-snap.windows", qos: .userInteractive)
+    /// Window server questions: quick, and never stuck behind an app that is slow to answer.
+    static let server = DispatchQueue(label: "notch-snap.server", qos: .userInteractive)
+    /// Accessibility: finding the app's window and moving it.
+    static let queue = DispatchQueue(label: "notch-snap.windows", qos: .userInitiated)
     /// How long one Accessibility call may wait for an app. Set on each element Notch Snap uses, never process-wide:
-    /// setting it on the system-wide element would change it for everything else in Vehla too.
-    private static let timeout: Float = 0.25
-    /// The newest lookup. Older ones still waiting on the queue are skipped, so clicking around in an app that
-    /// has stopped answering can't pile work up behind it.
+    /// setting it on the system-wide element would change it for everything else in Vehla too. An app that has just
+    /// been resized can be busy redrawing for a moment, and nothing waits on these calls, so it's not too short.
+    private static let timeout: Float = 1
+    /// The newest mouse-down. The watching after a snap stops as soon as there's a newer one.
     private static let latest = OSAllocatedUnfairLock(initialState: 0)
 
     static var allowed: Bool { AXIsProcessTrusted() }
@@ -45,45 +58,64 @@ enum Windows {
     static func newLookup() -> Int { latest.withLock { $0 += 1; return $0 } }
     static func isLatest(_ id: Int) -> Bool { latest.withLock { $0 == id } }
 
-    // MARK: Finding
+    // MARK: The window server
 
     /// The window under a point, if the point is near its top (the strip you drag a window by). `point` is in
-    /// Accessibility coordinates. The window server says which window is there without asking the app, so an app
-    /// that has stopped answering costs one short wait at most.
-    static func titleBarWindow(at point: CGPoint) -> WindowRef? {
-        guard let (pid, bounds) = frontWindow(at: point), pid != getpid() else { return nil }
-        let fromTop = point.y - bounds.minY
-        guard fromTop >= 0, fromTop <= 100, bounds.width > 80, bounds.height > 60 else { return nil }
-
-        let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, timeout)
-        var hit: AXUIElement?
-        var window: AXUIElement?
-        if AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &hit) == .success, let hit {
-            window = Self.window(containing: hit)
-        }
-        // Some apps don't answer the hit test for their title bar; their window list says which one it is.
-        if window == nil { window = matchingWindow(in: app, bounds: bounds) }
-        guard let window else { return nil }
-        AXUIElementSetMessagingTimeout(window, timeout)
-        guard let frame = frame(of: window), !isFullScreen(window) else { return nil }
-        return WindowRef(element: window, pid: pid, frame: frame)
-    }
-
-    /// The frontmost ordinary window under a point, from the window server (top-left coordinates, like Accessibility).
-    private static func frontWindow(at point: CGPoint) -> (pid_t, CGRect)? {
+    /// top-left coordinates. Vehla's own windows are left alone.
+    static func grab(at point: CGPoint) -> Grab? {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
                 as? [[String: Any]] else { return nil }
+        // Front to back: the first ordinary window under the point is the one the click went to.
         for info in list {
             guard (info[kCGWindowLayer as String] as? Int) == 0,
                   (info[kCGWindowAlpha as String] as? Double ?? 1) > 0.01,
-                  let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
-                  let bounds = CGRect(dictionaryRepresentation: boundsDict),
-                  bounds.contains(point),
-                  let pid = info[kCGWindowOwnerPID as String] as? Int else { continue }
-            return (pid_t(pid), bounds)
+                  let bounds = bounds(info), bounds.contains(point) else { continue }
+            guard let pid = info[kCGWindowOwnerPID as String] as? Int, pid_t(pid) != getpid(),
+                  let number = info[kCGWindowNumber as String] as? Int else { return nil }
+            let fromTop = point.y - bounds.minY
+            guard fromTop >= 0, fromTop <= 100, bounds.width > 80, bounds.height > 60 else { return nil }
+            return Grab(id: CGWindowID(number), pid: pid_t(pid), bounds: bounds)
         }
         return nil
+    }
+
+    /// Where a window is now, according to the window server.
+    static func bounds(of id: CGWindowID) -> CGRect? {
+        // The window server wants the IDs themselves in the array, not boxed numbers.
+        var values: [UnsafeRawPointer?] = [UnsafeRawPointer(bitPattern: UInt(id))]
+        guard let ids = CFArrayCreate(nil, &values, 1, nil),
+              let list = CGWindowListCreateDescriptionFromArray(ids) as? [[String: Any]], let info = list.first else { return nil }
+        return bounds(info)
+    }
+
+    private static func bounds(_ info: [String: Any]) -> CGRect? {
+        guard let dict = info[kCGWindowBounds as String] as? NSDictionary else { return nil }
+        return CGRect(dictionaryRepresentation: dict)
+    }
+
+    // MARK: Accessibility
+
+    /// The app's own handle for a grabbed window, matched by where the window server says it is now (after the drop,
+    /// when it has stopped moving). Falls back to the app's focused window, which a dragged window almost always is.
+    static func resolve(_ grab: Grab) -> WindowRef? {
+        let app = AXUIElementCreateApplication(grab.pid)
+        AXUIElementSetMessagingTimeout(app, timeout)
+        let now = bounds(of: grab.id) ?? grab.bounds
+        var window = matchingWindow(in: app, bounds: now)
+        if window == nil {
+            var value: CFTypeRef?
+            if AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &value) == .success,
+               let value, CFGetTypeID(value) == AXUIElementGetTypeID() {
+                let focused = value as! AXUIElement
+                AXUIElementSetMessagingTimeout(focused, timeout)
+                // Same size is enough: an app can be a moment late reporting where it was dropped.
+                if let frame = frame(of: focused), abs(frame.width - now.width) <= 4, abs(frame.height - now.height) <= 4 {
+                    window = focused
+                }
+            }
+        }
+        guard let window, let frame = frame(of: window), !isFullScreen(window) else { return nil }
+        return WindowRef(element: window, pid: grab.pid, frame: frame)
     }
 
     private static func matchingWindow(in app: AXUIElement, bounds: CGRect) -> AXUIElement? {
@@ -92,25 +124,8 @@ enum Windows {
               let windows = value as? [AXUIElement] else { return nil }
         return windows.first { window in
             AXUIElementSetMessagingTimeout(window, timeout)
-            return frame(of: window).map { SnapFit.close($0, bounds) } ?? false
+            return frame(of: window).map { SnapFit.close($0, bounds, within: 3) } ?? false
         }
-    }
-
-    private static func window(containing element: AXUIElement) -> AXUIElement? {
-        AXUIElementSetMessagingTimeout(element, timeout)
-        if role(element) == kAXWindowRole as String { return element }
-        var value: CFTypeRef?
-        if AXUIElementCopyAttributeValue(element, kAXWindowAttribute as CFString, &value) == .success,
-           let value, CFGetTypeID(value) == AXUIElementGetTypeID() {
-            return (value as! AXUIElement)
-        }
-        return nil
-    }
-
-    private static func role(_ element: AXUIElement) -> String? {
-        var value: CFTypeRef?
-        AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &value)
-        return value as? String
     }
 
     private static func isFullScreen(_ window: AXUIElement) -> Bool {
@@ -143,10 +158,14 @@ enum Windows {
     /// and the layout is put back if that happens. Nothing waits on the queue; the checks are scheduled.
     /// `layout` turns a usable area into the window's frame. The watching stops as soon as the mouse goes down
     /// again (`drag` is no longer the latest), so a window the person grabs straight away is never pulled back.
-    static func snap(_ window: WindowRef, visible: CGRect, drag: Int, layout: @escaping @Sendable (CGRect) -> CGRect,
+    static func snap(_ grab: Grab, visible: CGRect, drag: Int, layout: @escaping @Sendable (CGRect) -> CGRect,
                      done: @escaping @Sendable (SnapResult) -> Void) {
         queue.async {
             guard AXIsProcessTrusted() else { return done(.noAccess) }
+            guard let window = resolve(grab) else {
+                // Gone, or the app didn't say which window it was.
+                return done(bounds(of: grab.id) == nil ? .cantMove : .notResponding)
+            }
             let element = window.element
             guard settable(element, kAXPositionAttribute) else {
                 return done(frame(of: element) == nil ? .notResponding : .cantMove)
