@@ -156,9 +156,10 @@ enum Windows {
     /// Moves and resizes a window to a layout inside `visible` (Accessibility coordinates), then watches it for a
     /// moment: macOS's own "drag to the menu bar to fill" and some apps change the frame again just after a drop,
     /// and the layout is put back if that happens. Nothing waits on the queue; the checks are scheduled.
-    /// `layout` turns a usable area into the window's frame. The watching stops as soon as the mouse goes down
-    /// again (`drag` is no longer the latest), so a window the person grabs straight away is never pulled back.
-    static func snap(_ grab: Grab, visible: CGRect, drag: Int, layout: @escaping @Sendable (CGRect) -> CGRect,
+    /// `layout` turns a usable area into the window's frame. Other apps' docks on the display (`screen`, its whole
+    /// frame) are kept clear. The watching stops as soon as the mouse goes down again (`drag` is no longer the
+    /// latest), so a window the person grabs straight away is never pulled back.
+    static func snap(_ grab: Grab, screen: CGRect, visible: CGRect, drag: Int, layout: @escaping @Sendable (CGRect) -> CGRect,
                      done: @escaping @Sendable (SnapResult) -> Void) {
         queue.async {
             guard AXIsProcessTrusted() else { return done(.noAccess) }
@@ -171,7 +172,9 @@ enum Windows {
                 return done(frame(of: element) == nil ? .notResponding : .cantMove)
             }
             let resizable = settable(element, kAXSizeAttribute)
-            var area = usable(visible)
+            let docks = Docks.insets(for: screen)
+            func usable() -> CGRect { DockScan.usable(self.usable(visible), screen: screen, insets: docks) }
+            var area = usable()
             func wanted(in area: CGRect) -> CGRect {
                 resizable ? layout(area) : SnapFit.place(window.frame.size, target: layout(area), visible: area)
             }
@@ -182,7 +185,7 @@ enum Windows {
             if case .success(let placed) = result, abs(goal.minY - area.minY) < 1,
                placed.minY > area.minY + 1, placed.minY - visible.minY < 80 {
                 learnTop(placed.minY - visible.minY, for: visible)
-                area = usable(visible)
+                area = usable()
                 goal = wanted(in: area)
                 result = apply(element, goal, resize: resizable, visible: area)
             }
@@ -209,7 +212,10 @@ enum Windows {
 
     private static func learnTop(_ top: CGFloat, for visible: CGRect) { learntTops["\(visible)"] = top.rounded() }
 
-    /// Re-checks the frame after each delay; if something moved the window away from where it was put, puts it back.
+    /// Re-checks the frame after each delay. If something made the window bigger again (macOS's own fill, or an app
+    /// restoring its size), the layout is put back. A window moved or made smaller is left alone: that's another
+    /// app keeping windows clear of something, like a dock that moves windows off itself, and putting it back
+    /// would only start a tug of war.
     private static func watch(_ ref: UncheckedElement, wanted: CGRect, placed: CGRect, resize: Bool, visible: CGRect,
                               drag: Int, checks: [Double], finished: @escaping @Sendable (CGRect) -> Void) {
         guard let delay = checks.first else { return finished(placed) }
@@ -218,9 +224,11 @@ enum Windows {
             // Closed or stopped answering: leave it where it is.
             guard let now = frame(of: ref.element) else { return finished(placed) }
             var placed = placed
-            if !SnapFit.close(now, placed, within: 3),
-               case .success(let again) = apply(ref.element, wanted, resize: resize, visible: visible) {
+            let grew = now.width > placed.width + 3 || now.height > placed.height + 3
+            if grew, case .success(let again) = apply(ref.element, wanted, resize: resize, visible: visible) {
                 placed = again
+            } else if !SnapFit.close(now, placed, within: 3) {
+                placed = now
             }
             watch(ref, wanted: wanted, placed: placed, resize: resize, visible: visible, drag: drag,
                   checks: Array(checks.dropFirst()), finished: finished)

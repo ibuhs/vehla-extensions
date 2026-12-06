@@ -13,6 +13,11 @@ go anywhere else and nothing happens. There is no tab: nothing appears until you
   under the new one's Notch in the same drag, without a new click.
 - When another display sits directly above, the pointer passes under the Notch on its way up, so there the panel
   waits for it to rest a moment before opening.
+- Other apps' docks are kept clear: Vehla's Doki Dock, DockDoor and the like, at the bottom or either side.
+  macOS only leaves room for its own Dock, so Notch Snap measures them while the window is being carried: a
+  dock-sized window by what it holds (the Doki Dock's bar, not the taller window around it), and a screen-sized
+  window with a dock drawn inside (DockDoor) by where it catches the pointer.
+  A hidden dock takes no space, just like macOS's own.
 - Layouts fill the part of the display windows can use. Some displays report their full height as usable while
   macOS keeps windows below a menu bar there; Notch Snap notices the first time and lays out below it.
 
@@ -35,7 +40,8 @@ go anywhere else and nothing happens. There is no tab: nothing appears until you
 - While a window is carried, the mouse button is checked ten times a second. If the release never reaches Notch
   Snap (it went to Vehla itself, Mission Control, or a drag macOS cancelled), the drag ends and the panel closes.
 - After a drop the window is watched for about a second. If macOS's own "drag to the menu bar to fill" or the app
-  moves it again, the layout is put back. Grabbing the window again stops this at once.
+  makes it bigger again, the layout is put back. If another app moves it or makes it smaller (a dock moving
+  windows off itself, say), it's left there rather than fought over. Grabbing the window again stops this at once.
 - When a window can't go where it was dropped, a short notice says why: the app needs a bigger window (it's
   placed as close as it goes, against the same edges and on screen), the app isn't responding, or the window
   can't be moved. Windows that can't be resized are moved to the layout's edge at their own size.
@@ -61,5 +67,6 @@ Before macOS 26 it uses a frosted blur.
 
 ## Develop
 `swift test` covers the layouts, coordinate flipping on displays above, below and beside the main one, the
-picker's hit areas and placement, fitting windows with a minimum size, and the drag logic across displays.
+picker's hit areas and placement, fitting windows with a minimum size, measuring docks, and the drag logic
+across displays.
 `./build.sh` builds `dist/Notch Snap`.

@@ -185,6 +185,8 @@ final class SnapModel {
                 }
                 picker.state.allowed = Windows.allowed
                 picker.show(on: screen, geometry: geometry)
+                // Measured while the window is carried, so the drop doesn't wait for it.
+                if let main = NSScreen.screens.first?.frame.height { Docks.refresh(Flip.toAX(frame, mainHeight: main)) }
                 picker.hover(geometry.layout(at: NSEvent.mouseLocation, panel: picker.frame))
             }
         }
@@ -241,9 +243,10 @@ final class SnapModel {
     private func snap(_ window: Grab, to layout: SnapLayout, on screen: NSScreen) {
         guard let main = NSScreen.screens.first?.frame.height else { return }
         let area = Flip.toAX(screen.visibleFrame, mainHeight: main)
+        let whole = Flip.toAX(screen.frame, mainHeight: main)
         let size = window.bounds.size
         let app = NSRunningApplication(processIdentifier: window.pid)?.localizedName ?? "The app"
-        Windows.snap(window, visible: area, drag: drag, layout: { usable in
+        Windows.snap(window, screen: whole, visible: area, drag: drag, layout: { usable in
             Flip.toAX(layout.frame(in: Flip.fromAX(usable, mainHeight: main), current: size), mainHeight: main)
         }) { [weak self] result in
             onMain { [weak self] in self?.report(result, app: app, layout: layout) }

@@ -235,3 +235,90 @@ import Testing
         #expect(abs(trigger.midX - ultrawide.midX) < 1 && trigger.maxY == ultrawide.maxY)
     }
 }
+
+@Suite struct DockTests {
+    // Top-left coordinates, like the window server: a 1512×982 display with a 33 pt menu bar.
+    let screen = CGRect(x: 0, y: 0, width: 1512, height: 982)
+    let visible = CGRect(x: 0, y: 33, width: 1512, height: 949)
+
+    @Test func measuresACentredFloatingDock() {
+        // A dock 600 pt wide, 8 pt above the bottom edge, 58 pt tall.
+        let reach = DockScan.reach(limit: 300) { along, depth in
+            abs(along - 0.5) * 1512 < 300 && depth >= 8 && depth <= 66
+        }
+        #expect(reach >= 66 && reach <= 80)
+    }
+
+    @Test func noDockOrOnlyAHotZoneTakesNoSpace() {
+        #expect(DockScan.reach(limit: 300) { _, _ in false } == 0)
+        // A 12 pt strip along the edge that shows a hidden dock when the pointer touches it.
+        #expect(DockScan.reach(limit: 300) { _, depth in depth <= 12 } == 0)
+    }
+
+    @Test func aWindowAboveTheDockDoesntCount() {
+        // The dock catches the pointer up to 60 pt; above a gap, another of the app's windows does too.
+        let reach = DockScan.reach(limit: 300) { _, depth in depth <= 60 || (depth >= 120 && depth <= 200) }
+        #expect(reach < 120)
+    }
+
+    @Test func aDockSizedWindowIsMeasuredByWhatItHolds() {
+        // Vehla's Doki Dock: a 512×52 bar 6 pt above the bottom, inside a taller window.
+        let bar = CGRect(x: 500, y: 924, width: 512, height: 52)
+        #expect(DockScan.insets(for: bar, on: screen) == EdgeInsets(bottom: 62))
+        // A dock down the left side.
+        #expect(DockScan.insets(for: CGRect(x: 4, y: 300, width: 60, height: 400), on: screen) == EdgeInsets(left: 68))
+        #expect(DockScan.insets(for: CGRect(x: 1452, y: 300, width: 60, height: 400), on: screen) == EdgeInsets(right: 64))
+        // Floating in the middle of the screen, or too big to be a dock: not a dock.
+        #expect(DockScan.insets(for: CGRect(x: 500, y: 400, width: 512, height: 52), on: screen) == .none)
+        #expect(DockScan.insets(for: CGRect(x: 0, y: 500, width: 1512, height: 482), on: screen) == .none)
+        #expect(DockScan.combine(EdgeInsets(bottom: 62), EdgeInsets(bottom: 70, left: 10)) == EdgeInsets(bottom: 70, left: 10))
+    }
+
+    @Test func usableAreaLeavesRoomForDocks() {
+        let bottom = DockScan.usable(visible, screen: screen, insets: EdgeInsets(bottom: 66))
+        #expect(bottom == CGRect(x: 0, y: 33, width: 1512, height: 883))
+        let side = DockScan.usable(visible, screen: screen, insets: EdgeInsets(left: 80))
+        #expect(side.minX == 80 && side.maxX == 1512 && side.height == 949)
+        // macOS's own Dock is already outside `visible`; a dock app over the same place doesn't take it twice.
+        let withAppleDock = CGRect(x: 0, y: 33, width: 1512, height: 880)
+        #expect(DockScan.usable(withAppleDock, screen: screen, insets: EdgeInsets(bottom: 66)).maxY == 913)
+        // Nonsense measurements are ignored rather than squeezing windows.
+        #expect(DockScan.usable(visible, screen: screen, insets: EdgeInsets(bottom: 700)) == visible)
+    }
+}
+
+@Suite struct DockShapeTests {
+    let laptop = CGRect(x: 0, y: 0, width: 1512, height: 982)
+    let ultrawide = CGRect(x: -876, y: 982, width: 3440, height: 1440)   // below the laptop, top-left coordinates
+
+    @Test func docksOfAnySizeAreRecognised() {
+        // Doki as it is on the laptop: 512×106.
+        #expect(DockScan.classify(CGRect(x: 500, y: 876, width: 512, height: 106), on: laptop) == .dockSized([.bottom]))
+        // A three-app dock on the ultrawide: 150 pt of a 3440 pt edge.
+        let short = CGRect(x: ultrawide.midX - 75, y: ultrawide.maxY - 106, width: 150, height: 106)
+        #expect(DockScan.classify(short, on: ultrawide) == .dockSized([.bottom]))
+        // Docks down either side, short or long.
+        #expect(DockScan.classify(CGRect(x: 0, y: 400, width: 70, height: 180), on: laptop) == .dockSized([.left]))
+        #expect(DockScan.classify(CGRect(x: 1442, y: 100, width: 70, height: 800), on: laptop) == .dockSized([.right]))
+        #expect(DockScan.classify(CGRect(x: ultrawide.maxX - 70, y: ultrawide.midY - 60, width: 70, height: 120), on: ultrawide) == .dockSized([.right]))
+        // A full-width bar, and a dock floating a little above the edge.
+        #expect(DockScan.classify(CGRect(x: 0, y: 920, width: 1512, height: 62), on: laptop) == .dockSized([.bottom]))
+        #expect(DockScan.classify(CGRect(x: 600, y: 900, width: 300, height: 60), on: laptop) == .dockSized([.bottom]))
+    }
+
+    @Test func screenSizedWindowsAreScannedOnTheirEdges() {
+        // DockDoor: as big as the screen under the menu bar.
+        #expect(DockScan.classify(CGRect(x: 0, y: 33, width: 1512, height: 949), on: laptop) == .screenSized([.bottom, .left, .right]))
+    }
+
+    @Test func otherFloatingThingsAreNotDocks() {
+        // Edge tabs and a small badge (MacRelay, Clop), a hot-zone strip, a corner mini player, a floating panel.
+        #expect(DockScan.classify(CGRect(x: 0, y: 447, width: 10, height: 120), on: laptop) == .none)
+        #expect(DockScan.classify(CGRect(x: 1492, y: 906, width: 20, height: 72), on: laptop) == .none)
+        #expect(DockScan.classify(CGRect(x: 0, y: 970, width: 1512, height: 12), on: laptop) == .none)
+        #expect(DockScan.classify(CGRect(x: 1100, y: 880, width: 400, height: 90), on: laptop) == .none)
+        #expect(DockScan.classify(CGRect(x: 500, y: 300, width: 500, height: 300), on: laptop) == .none)
+        // Vehla's open Notch: big, but against the top.
+        #expect(DockScan.classify(CGRect(x: 416, y: 0, width: 680, height: 780), on: laptop) == .none)
+    }
+}
