@@ -126,8 +126,16 @@ final class SnapModel {
                 self.grabbed = window
                 self.tracker.grabbedWindow()
                 self.startWatchdog()
+                self.primePicker(at: NSEvent.mouseLocation)
             }
         }
+    }
+
+    /// Readies the picker for the display the drag is on, invisibly, so it opens without a slow first frame.
+    private func primePicker(at point: CGPoint) {
+        guard let screen = screen(at: point) else { return }
+        let geometry = PickerGeometry(notchHeight: PickerPanel.notchHeight(of: screen))
+        panel(for: geometry, on: screen).prime(on: screen, geometry: geometry)
     }
 
     private func dragged(to point: CGPoint) {
@@ -140,7 +148,9 @@ final class SnapModel {
             self.geometry = geometry
             pendingOpen?.cancel()
             picker?.hide()
+            picker?.unprime()
             picker = panel(for: geometry, on: screen)
+            picker?.prime(on: screen, geometry: geometry)
             tracker.screenChanged()
         }
         guard let geometry, let picker else { return }
@@ -209,6 +219,7 @@ final class SnapModel {
     private func endDrag() {
         pendingOpen?.cancel()
         picker?.hide()
+        pickers.values.forEach { $0.unprime() }
         _ = tracker.up()
         grabbed = nil
         stopWatchdog()

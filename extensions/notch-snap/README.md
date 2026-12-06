@@ -17,7 +17,9 @@ go anywhere else and nothing happens. There is no tab: nothing appears until you
   macOS only leaves room for its own Dock, so Notch Snap measures them while the window is being carried: a
   dock-sized window by what it holds (the Doki Dock's bar, not the taller window around it), and a screen-sized
   window with a dock drawn inside (DockDoor) by where it catches the pointer.
-  A hidden dock takes no space, just like macOS's own.
+  A hidden dock takes no space, just like macOS's own, including docks that keep their window and slide the bar
+  off the screen to hide (the Doki Dock does). Each drop uses a fresh measurement, so hiding or showing the dock
+  counts straight away.
 - Layouts fill the part of the display windows can use. Some displays report their full height as usable while
   macOS keeps windows below a menu bar there; Notch Snap notices the first time and lays out below it.
 
@@ -26,6 +28,9 @@ go anywhere else and nothing happens. There is no tab: nothing appears until you
   views. When displays change, they're rebuilt once things settle, never during a drag.
 - Opening and closing animate a mask in Core Animation (a spring out of the Notch's own shape, a quick ease
   back in), which the system compositor runs: a busy main thread can't make it stutter.
+- When you pick up a window, the panel is put on screen closed and invisible, so its first frame is drawn during
+  the drag. It only becomes visible once a fresh frame is ready, so the first open after a long rest never shows
+  an old, unshaped picture of whatever was behind it.
 - On the main thread, opening takes about 1 ms and each mouse movement about 4 µs.
 - Which window you grabbed, and whether it's moving, comes from the window server, which answers in under a
   millisecond whatever the app is doing. So the panel opens even when the app is busy, for example still

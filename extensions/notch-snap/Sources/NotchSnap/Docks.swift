@@ -10,7 +10,7 @@ enum Docks {
     private struct Measured { let insets: EdgeInsets; let at: Double }
     private static let cache = OSAllocatedUnfairLock<[String: Measured]>(initialState: [:])
     /// A dock can appear, hide or change size at any time, so a measurement is only trusted briefly.
-    private static let fresh: Double = 8
+    private static let fresh: Double = 1
 
     /// Starts measuring a display (top-left coordinates). Called when the picker opens.
     static func refresh(_ screen: CGRect) {
@@ -20,9 +20,14 @@ enum Docks {
     /// The docks on a display: the latest measurement if it's recent, otherwise measured now, waiting at most
     /// `wait` seconds (an app that has stopped answering can't hold up the snap; it just goes without).
     static func insets(for screen: CGRect, wait: Double = 0.5) -> EdgeInsets {
-        if let known = cache.withLock({ $0["\(screen)"] }), CACurrentMediaTime() - known.at < fresh { return known.insets }
+        // Queued behind any measurement already under way (from when the picker opened), so its result is used;
+        // measured again if that's more than a moment old.
         let done = DispatchSemaphore(value: 0)
-        queue.async { store(measure(screen), for: screen); done.signal() }
+        queue.async {
+            let known = cache.withLock { $0["\(screen)"] }
+            if known.map({ CACurrentMediaTime() - $0.at >= fresh }) ?? true { store(measure(screen), for: screen) }
+            done.signal()
+        }
         guard done.wait(timeout: .now() + wait) == .success else { return .none }
         return cache.withLock { $0["\(screen)"]?.insets } ?? .none
     }
@@ -55,9 +60,11 @@ enum Docks {
             switch DockScan.classify(bounds, on: screen) {
             case .none: continue
             case .dockSized:
-                let part = bounds.intersection(screen)
-                let content = contentFrame(pid: pid, window: bounds)?.intersection(screen) ?? part
-                insets = DockScan.combine(insets, DockScan.insets(for: content, on: screen))
+                switch contents(pid: pid, window: bounds, screen: screen) {
+                case .shown(let content): insets = DockScan.combine(insets, DockScan.insets(for: content, on: screen))
+                case .hidden: break   // the window stays, but its dock has slid off the screen
+                case .unknown: insets = DockScan.combine(insets, DockScan.insets(for: bounds.intersection(screen), on: screen))
+                }
             case .screenSized(let edges):
                 if edges.contains(.bottom) { bottom.insert(pid) }
                 if edges.contains(.left) { left.insert(pid) }
@@ -92,9 +99,12 @@ enum Docks {
         return DockScan.combine(insets, caught)
     }
 
-    /// The part of a window its contents take up, from the app's Accessibility description: everything inside it
-    /// that's smaller than the window itself. Nil if the app doesn't describe it.
-    private static func contentFrame(pid: pid_t, window bounds: CGRect) -> CGRect? {
+    private enum Contents { case shown(CGRect), hidden, unknown }
+
+    /// The part of the screen a window's contents take up, from the app's Accessibility description: everything in
+    /// it that's smaller than the window itself. A dock that hides often keeps its window and slides the bar off
+    /// the screen, so contents that are all off screen mean hidden. Unknown if the app doesn't describe them.
+    private static func contents(pid: pid_t, window bounds: CGRect, screen: CGRect) -> Contents {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.3)
         var value: CFTypeRef?
@@ -103,8 +113,9 @@ enum Docks {
               let window = windows.first(where: { element in
                   AXUIElementSetMessagingTimeout(element, 0.3)
                   return Windows.frame(of: element).map { SnapFit.close($0, bounds, within: 2) } ?? false
-              }) else { return nil }
+              }) else { return .unknown }
         var content = CGRect.null
+        var described = false
         var level: [AXUIElement] = [window]
         var visited = 0
         for _ in 0..<5 {
@@ -119,7 +130,9 @@ enum Docks {
                     AXUIElementSetMessagingTimeout(child, 0.3)
                     if let frame = Windows.frame(of: child), frame.width > 0, frame.height > 0,
                        frame.height < bounds.height * 0.9 || frame.width < bounds.width * 0.9 {
-                        content = content.union(frame.intersection(bounds))
+                        described = true
+                        let onScreen = frame.intersection(bounds).intersection(screen)
+                        if !onScreen.isNull, onScreen.width > 1, onScreen.height > 1 { content = content.union(onScreen) }
                     } else {
                         next.append(child)   // as big as the window: look inside
                     }
@@ -128,6 +141,7 @@ enum Docks {
             level = next
             if level.isEmpty || visited > 150 { break }
         }
-        return content.isNull ? nil : content
+        guard described else { return .unknown }
+        return content.isNull ? .hidden : .shown(content)
     }
 }

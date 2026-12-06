@@ -108,29 +108,75 @@ final class PickerPanel {
     private(set) var isShown = false
     private var closeGeneration = 0
 
+    /// One frame at 60 Hz: long enough for the window server to have the new frame before the panel is seen.
+    private static let reveal: Double = 1.0 / 60
+
     func show(on screen: NSScreen, geometry: PickerGeometry) {
         closeGeneration += 1
+        let generation = closeGeneration
         let panel = prepare(for: screen, geometry: geometry)
         guard let mask, let content = panel.contentView?.layer else { return }
         isShown = true
+        // A panel that was off screen (or only primed, invisible) could show the window server's old picture of
+        // it for the first frames: unshaped, with a stale view of whatever was behind it. So it stays invisible
+        // until its new frame has been drawn, and the opening animation starts then.
+        let unseen = !panel.isVisible || panel.alphaValue < 1
         let full = openPath(geometry)
-        let start = mask.presentation()?.path ?? notchPath(geometry)
+        let start = unseen ? notchPath(geometry) : (mask.presentation()?.path ?? notchPath(geometry))
+        let fromOpacity: Float = unseen ? 0 : (content.presentation()?.opacity ?? 0.6)
         mask.removeAllAnimations(); content.removeAllAnimations()
+        if !panel.isVisible { panel.alphaValue = 0; panel.orderFrontRegardless() }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         mask.path = full
         content.opacity = 1
         CATransaction.commit()
-        if !panel.isVisible { panel.orderFrontRegardless() }
 
+        let begin = CACurrentMediaTime() + (unseen ? Self.reveal : 0)
         let grow = CASpringAnimation(keyPath: "path")
         grow.fromValue = start; grow.toValue = full
         grow.mass = 1; grow.stiffness = 320; grow.damping = 32; grow.initialVelocity = 0
         grow.duration = grow.settlingDuration
+        grow.beginTime = begin; grow.fillMode = .backwards
         mask.add(grow, forKey: "grow")
         let fade = CABasicAnimation(keyPath: "opacity")
-        fade.fromValue = content.presentation()?.opacity ?? 0.6; fade.toValue = 1; fade.duration = 0.12
+        fade.fromValue = fromOpacity; fade.toValue = 1; fade.duration = 0.12
+        fade.beginTime = begin; fade.fillMode = .backwards
         content.add(fade, forKey: "fade")
+        // Sent to the window server now rather than at the end of this turn of the run loop.
+        CATransaction.flush()
+
+        guard unseen else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.reveal) { [weak self, weak panel] in
+            MainActor.assumeIsolated {
+                guard let self, let panel, self.isShown, self.closeGeneration == generation else { return }
+                panel.alphaValue = 1
+            }
+        }
+    }
+
+    /// Puts the panel on screen closed and invisible as soon as a window is picked up, so its first frame is drawn
+    /// during the drag rather than when it opens (after a long rest that first frame can take a while).
+    func prime(on screen: NSScreen, geometry: PickerGeometry) {
+        guard !isShown else { return }
+        let panel = prepare(for: screen, geometry: geometry)
+        guard !panel.isVisible, let mask, let content = panel.contentView?.layer else { return }
+        mask.removeAllAnimations(); content.removeAllAnimations()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        mask.path = notchPath(geometry)
+        content.opacity = 0
+        CATransaction.commit()
+        panel.alphaValue = 0
+        panel.orderFrontRegardless()
+        panel.displayIfNeeded()
+        CATransaction.flush()
+    }
+
+    /// Takes a primed panel that never opened back off screen.
+    func unprime() {
+        guard !isShown, let panel, panel.isVisible, panel.alphaValue == 0 else { return }
+        panel.orderOut(nil)
     }
 
     func hide(animated: Bool = true) {
@@ -139,7 +185,7 @@ final class PickerPanel {
         state.hovered = nil
         closeGeneration += 1
         let generation = closeGeneration
-        guard animated else { panel.orderOut(nil); return }
+        guard animated else { panel.alphaValue = 0; panel.orderOut(nil); return }
         let end = notchPath(geometry)
         let from = mask.presentation()?.path ?? mask.path
         mask.removeAllAnimations()
@@ -153,6 +199,8 @@ final class PickerPanel {
             onMain {
                 // Not if it was opened again meanwhile.
                 guard let self, self.closeGeneration == generation else { return }
+                // Invisible before it goes, so the picture the window server keeps of it is a blank one.
+                self.panel?.alphaValue = 0
                 self.panel?.orderOut(nil)
             }
         }
@@ -176,7 +224,6 @@ final class PickerPanel {
         panel.contentView?.layoutSubtreeIfNeeded()
         panel.displayIfNeeded()
         panel.orderOut(nil)
-        panel.alphaValue = 1
     }
 
     func hover(_ layout: SnapLayout?) { if state.hovered != layout { state.hovered = layout } }
