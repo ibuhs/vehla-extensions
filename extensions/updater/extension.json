@@ -1,0 +1,25 @@
+{
+  "apiVersion": 4,
+  "id": "com.michaelwiseman.vehla.updater",
+  "name": "Updater",
+  "version": "1.3.0",
+  "description": "Checks a few times a day for updates to your apps, Homebrew formulae and casks, global npm packages and App Store apps. Updates Homebrew and npm in one click and hands the rest to the app, the App Store or the developer.",
+  "author": "Michael Wiseman",
+  "runtime": "notch",
+  "entrypoint": "bin/Updater.bundle",
+  "capabilities": [
+    "persistentStorage",
+    "networkAccess",
+    "clipboardWrite"
+  ],
+  "notch": {
+    "background": true,
+    "tabs": [
+      { "id": "updater", "title": "Updater", "systemImage": "arrow.triangle.2.circlepath" }
+    ],
+    "activities": [
+      { "id": "updates", "title": "Updates available" },
+      { "id": "progress", "title": "Updating" }
+    ]
+  }
+}
