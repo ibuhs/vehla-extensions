@@ -81,19 +81,25 @@ public enum DockScan {
                 else if found > 0 || depth > 40 { break }
                 depth += step
             }
+            // Then point by point above the last hit, to the dock's exact edge.
+            if found > 0 {
+                var exact = found + 1
+                while exact < found + step, exact <= limit, isDock(along, exact) { found = exact; exact += 1 }
+            }
             best = max(best, found)
         }
         guard best >= minimumDock else { return 0 }
-        // The step that may have been missed above the last hit, and a few points of breathing room.
-        return (best + step + 4).rounded(.up)
+        // Exactly to the dock's edge, as macOS does with its own Dock: some dock apps (DockDoor) stretch a window
+        // that stops short of them down to their edge, and a gap here would have the two of them disagreeing.
+        return best.rounded(.up)
     }
 
     /// The space a dock takes in from each edge it sits against, given what it draws (`content`, top-left
-    /// coordinates). Only edges the dock is near count, and a few points are left between it and windows.
+    /// coordinates). Only edges the dock is near count. Windows go right up to it, as they do to macOS's Dock.
     public static func insets(for content: CGRect, on screen: CGRect) -> EdgeInsets {
         var insets = EdgeInsets()
         guard !content.isNull, content.width > 0, content.height > 0 else { return insets }
-        let gap: CGFloat = 4
+        let gap: CGFloat = 0
         if content.maxY >= screen.maxY - 40, content.height <= screen.height * 0.3, content.width >= content.height {
             insets.bottom = (screen.maxY - content.minY + gap).rounded(.up)
         }

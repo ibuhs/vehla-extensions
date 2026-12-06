@@ -172,6 +172,7 @@ enum Windows {
                 return done(frame(of: element) == nil ? .notResponding : .cantMove)
             }
             let resizable = settable(element, kAXSizeAttribute)
+            let dropped = bounds(of: grab.id) ?? window.frame
             let docks = Docks.insets(for: screen)
             func usable() -> CGRect { DockScan.usable(self.usable(visible), screen: screen, insets: docks) }
             var area = usable()
@@ -179,23 +180,24 @@ enum Windows {
                 resizable ? layout(area) : SnapFit.place(window.frame.size, target: layout(area), visible: area)
             }
             var goal = wanted(in: area)
-            var result = apply(element, goal, resize: resizable, visible: area)
+            var result = apply(element, id: grab.id, goal, resize: resizable, visible: area)
             // Some displays report their whole height as usable while macOS keeps windows below a menu bar there.
             // When a window is held lower than the top it was given, that strip is learnt and the layout redone.
-            if case .success(let placed) = result, abs(goal.minY - area.minY) < 1,
-               placed.minY > area.minY + 1, placed.minY - visible.minY < 80 {
-                learnTop(placed.minY - visible.minY, for: visible)
+            if case .success(let placed) = result,
+               let strip = TopStrip.learnable(goal: goal, placed: placed, area: area, visible: visible) {
+                learnTop(strip, for: visible)
                 area = usable()
                 goal = wanted(in: area)
-                result = apply(element, goal, resize: resizable, visible: area)
+                result = apply(element, id: grab.id, goal, resize: resizable, visible: area)
             }
             switch result {
             case .failure(let failure): done(failure)
             case .success(let placed):
                 let target = layout(area)
-                watch(UncheckedElement(element), wanted: goal, placed: placed, resize: resizable, visible: area,
+                watch(UncheckedElement(element), id: grab.id, dropped: dropped, wanted: goal, placed: placed, resize: resizable, visible: area,
                       drag: drag, checks: [0.15, 0.3, 0.5]) { last in
-                    let bigger = last.width > target.width + 2 || last.height > target.height + 2
+                    // A few points over is an app's own rounding, not worth a notice.
+                    let bigger = last.width > target.width + 6 || last.height > target.height + 6
                     done(resizable && bigger ? .tooSmall : .moved)
                 }
             }
@@ -206,59 +208,125 @@ enum Windows {
     nonisolated(unsafe) private static var learntTops: [String: CGFloat] = [:]
 
     private static func usable(_ visible: CGRect) -> CGRect {
-        guard let top = learntTops["\(visible)"], top < visible.height / 2 else { return visible }
+        guard let top = learntTops["\(visible)"], top <= TopStrip.maximum else { return visible }
         return CGRect(x: visible.minX, y: visible.minY + top, width: visible.width, height: visible.height - top)
     }
 
+    static func forgetTopStrips() { queue.async { learntTops.removeAll() } }
+
     private static func learnTop(_ top: CGFloat, for visible: CGRect) { learntTops["\(visible)"] = top.rounded() }
 
-    /// Re-checks the frame after each delay. If something made the window bigger again (macOS's own fill, or an app
-    /// restoring its size), the layout is put back. A window moved or made smaller is left alone: that's another
-    /// app keeping windows clear of something, like a dock that moves windows off itself, and putting it back
-    /// would only start a tug of war.
-    private static func watch(_ ref: UncheckedElement, wanted: CGRect, placed: CGRect, resize: Bool, visible: CGRect,
-                              drag: Int, checks: [Double], finished: @escaping @Sendable (CGRect) -> Void) {
+    /// Re-checks the frame after each delay. If something made the window clearly bigger again (macOS's own fill,
+    /// or an app restoring its old size), or the app slid it back to where it was dropped, the layout is put back,
+    /// twice at most. Anything smaller is left as it is: an app settling on its own size a few points off (Dia does,
+    /// half a second later), a terminal rounding to whole rows, a dock app nudging it off its dock. Putting those
+    /// back would only start a tug of war, and the window would bob up and down.
+    private static func watch(_ ref: UncheckedElement, id: CGWindowID, dropped: CGRect, wanted: CGRect, placed: CGRect,
+                              resize: Bool, visible: CGRect, drag: Int, checks: [Double], putBack: Int = 2,
+                              finished: @escaping @Sendable (CGRect) -> Void) {
         guard let delay = checks.first else { return finished(placed) }
         queue.asyncAfter(deadline: .now() + delay) {
             guard isLatest(drag) else { return finished(placed) }
             // Closed or stopped answering: leave it where it is.
-            guard let now = frame(of: ref.element) else { return finished(placed) }
-            var placed = placed
-            let grew = now.width > placed.width + 3 || now.height > placed.height + 3
-            if grew, case .success(let again) = apply(ref.element, wanted, resize: resize, visible: visible) {
+            // The window server's frame: an app's own answer can lag behind where the window really is.
+            guard let now = bounds(of: id) ?? frame(of: ref.element) else { return finished(placed) }
+            var placed = placed, putBack = putBack
+            let undone = SnapFit.grewBack(now, placed: placed)
+                || SnapFit.slidBack(now, placed: placed, wanted: wanted, dropped: dropped)
+            if undone, putBack > 0,
+               case .success(let again) = apply(ref.element, id: id, wanted, resize: resize, visible: visible) {
+                putBack -= 1
                 placed = again
             } else if !SnapFit.close(now, placed, within: 3) {
                 placed = now
             }
-            watch(ref, wanted: wanted, placed: placed, resize: resize, visible: visible, drag: drag,
-                  checks: Array(checks.dropFirst()), finished: finished)
+            watch(ref, id: id, dropped: dropped, wanted: wanted, placed: placed, resize: resize, visible: visible, drag: drag,
+                  checks: Array(checks.dropFirst()), putBack: putBack, finished: finished)
         }
     }
 
-    /// Size, then position, then size again: an app that won't grow past the screen's edge gets its full size once
-    /// it has moved. If the app keeps the window bigger than asked, it's moved back inside the usable area.
-    private static func apply(_ window: AXUIElement, _ target: CGRect, resize: Bool, visible: CGRect) -> Result<CGRect, SnapResult> {
+    /// Moves and sizes a window, then checks where it really ended up with the window server, not the app: some
+    /// apps (Dia, for one) answer with an out-of-date frame for a moment.
+    ///
+    /// The order avoids passing over anything on the way: a window going up is moved first, then sized; one going
+    /// down is sized first, then moved. The size is asked for once more at the end, for apps that won't grow past
+    /// the screen's edge before they've moved.
+    ///
+    /// Only a move the app plainly ignored (the window is still where it was) is tried again; some apps do that
+    /// straight after their own drag ends. An app that took the move but picked its own size (rounding to its
+    /// own steps, like a terminal's rows) is left as it chose, so nothing is nudged back and forth. If the app
+    /// keeps the window bigger than asked, it's placed against the layout's edges, on screen.
+    private static func apply(_ window: AXUIElement, id: CGWindowID, _ target: CGRect, resize: Bool,
+                              visible: CGRect) -> Result<CGRect, SnapResult> {
         var origin = target.origin, size = target.size
         guard let position = AXValueCreate(.cgPoint, &origin), let extent = AXValueCreate(.cgSize, &size) else {
             return .failure(.cantMove)
         }
-        if resize { AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, extent) }
-        let moved = AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, position)
-        if resize { AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, extent) }
-        switch moved {
-        case .success: break
-        case .apiDisabled: return .failure(.noAccess)
-        case .cannotComplete: return .failure(.notResponding)
-        default: return .failure(.cantMove)
+        let before = bounds(of: id) ?? frame(of: window) ?? target
+        let upward = target.minY < before.minY - 1
+        var now = before
+        for attempt in 0..<3 {
+            if resize && !upward { AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, extent) }
+            let moved = AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, position)
+            if resize { AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, extent) }
+            if attempt == 0 {
+                switch moved {
+                case .success: break
+                case .apiDisabled: return .failure(.noAccess)
+                case .cannotComplete: return .failure(.notResponding)
+                default: return .failure(.cantMove)
+                }
+            }
+            guard let seen = settled(window, id: id, toward: target) else { return .failure(.notResponding) }
+            now = seen
+            if SnapFit.close(now, target, within: 3) {
+                // An app's own rounding can leave it a point or two over the usable area's edge (onto a dock):
+                // moved back inside, at the size it chose.
+                guard let inside = SnapFit.inside(now, visible) else { return .success(now) }
+                var corner = inside.origin
+                if let fix = AXValueCreate(.cgPoint, &corner) {
+                    AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, fix)
+                }
+                return .success(settled(window, id: id, toward: inside) ?? now)
+            }
+            if now.width > target.width + 2 || now.height > target.height + 2 {
+                // Bigger than the layout (the app's minimum size): kept against the layout's edges and on the
+                // screen. Then the size is asked for again, since an app held at the screen's edge may have taken
+                // less than it could in the other direction, and the result is placed once more.
+                var fitted = SnapFit.place(now.size, target: target, visible: visible)
+                for _ in 0..<2 {
+                    var corner = fitted.origin
+                    if let fix = AXValueCreate(.cgPoint, &corner) {
+                        AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, fix)
+                    }
+                    if resize { AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, extent) }
+                    now = settled(window, id: id, toward: fitted) ?? now
+                    let again = SnapFit.place(now.size, target: target, visible: visible)
+                    if SnapFit.close(now, again, within: 3) { break }
+                    fitted = again
+                }
+                return .success(now)
+            }
+            guard SnapFit.ignored(now, before: before, target: target, resize: resize) else { break }
         }
-        guard let now = frame(of: window) else { return .failure(.notResponding) }
-        guard now.width > target.width + 2 || now.height > target.height + 2 else { return .success(now) }
-        // Bigger than the layout: kept against the layout's edges and on the screen.
-        var fitted = SnapFit.place(now.size, target: target, visible: visible).origin
-        if let fix = AXValueCreate(.cgPoint, &fitted) {
-            AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, fix)
+        return .success(now)
+    }
+
+    /// Where the window really is once the app has caught up: the window server's frame, as soon as it matches
+    /// the target, or once it has stopped changing (an app that took less than asked, or ignored the move).
+    /// Falls back to the app's own answer when the window server has nothing (the window is on another Space).
+    private static func settled(_ window: AXUIElement, id: CGWindowID, toward target: CGRect) -> CGRect? {
+        let start = CACurrentMediaTime()
+        var last = bounds(of: id), steady = 0
+        while CACurrentMediaTime() - start < 0.3 {
+            guard let seen = last else { break }
+            if SnapFit.close(seen, target, within: 3) { return seen }
+            usleep(15_000)
+            let next = bounds(of: id)
+            if next == last { steady += 1 } else { steady = 0; last = next }
+            if steady >= 4, CACurrentMediaTime() - start > 0.09 { break }
         }
-        return .success(frame(of: window) ?? now)
+        return last ?? frame(of: window)
     }
 }
 

@@ -246,7 +246,8 @@ import Testing
         let reach = DockScan.reach(limit: 300) { along, depth in
             abs(along - 0.5) * 1512 < 300 && depth >= 8 && depth <= 66
         }
-        #expect(reach >= 66 && reach <= 80)
+        // To its exact edge, with no gap: dock apps like DockDoor stretch windows that stop short of them.
+        #expect(reach == 66)
     }
 
     @Test func noDockOrOnlyAHotZoneTakesNoSpace() {
@@ -264,10 +265,10 @@ import Testing
     @Test func aDockSizedWindowIsMeasuredByWhatItHolds() {
         // Vehla's Doki Dock: a 512×52 bar 6 pt above the bottom, inside a taller window.
         let bar = CGRect(x: 500, y: 924, width: 512, height: 52)
-        #expect(DockScan.insets(for: bar, on: screen) == EdgeInsets(bottom: 62))
+        #expect(DockScan.insets(for: bar, on: screen) == EdgeInsets(bottom: 58))
         // A dock down the left side.
-        #expect(DockScan.insets(for: CGRect(x: 4, y: 300, width: 60, height: 400), on: screen) == EdgeInsets(left: 68))
-        #expect(DockScan.insets(for: CGRect(x: 1452, y: 300, width: 60, height: 400), on: screen) == EdgeInsets(right: 64))
+        #expect(DockScan.insets(for: CGRect(x: 4, y: 300, width: 60, height: 400), on: screen) == EdgeInsets(left: 64))
+        #expect(DockScan.insets(for: CGRect(x: 1452, y: 300, width: 60, height: 400), on: screen) == EdgeInsets(right: 60))
         // Floating in the middle of the screen, or too big to be a dock: not a dock.
         #expect(DockScan.insets(for: CGRect(x: 500, y: 400, width: 512, height: 52), on: screen) == .none)
         #expect(DockScan.insets(for: CGRect(x: 0, y: 500, width: 1512, height: 482), on: screen) == .none)
@@ -320,5 +321,96 @@ import Testing
         #expect(DockScan.classify(CGRect(x: 500, y: 300, width: 500, height: 300), on: laptop) == .none)
         // Vehla's open Notch: big, but against the top.
         #expect(DockScan.classify(CGRect(x: 416, y: 0, width: 680, height: 780), on: laptop) == .none)
+    }
+}
+
+@Suite struct TopStripTests {
+    let visible = CGRect(x: 0, y: 33, width: 1512, height: 949)
+
+    @Test func learnsAStripMacOSHoldsWindowsBelow() {
+        let goal = CGRect(x: 0, y: 33, width: 756, height: 949)
+        let placed = CGRect(x: 0, y: 58, width: 756, height: 924)
+        #expect(TopStrip.learnable(goal: goal, placed: placed, area: visible, visible: visible) == 25)
+    }
+
+    @Test func anAppThatIgnoredTheMoveTeachesNothing() {
+        // Dia, straight after its own drag: new size, but left where it was dropped.
+        let goal = CGRect(x: 0, y: 33, width: 1512, height: 474)
+        let placed = CGRect(x: 821, y: 87, width: 1512, height: 474)
+        #expect(TopStrip.learnable(goal: goal, placed: placed, area: visible, visible: visible) == nil)
+    }
+
+    @Test func neverMoreThanAMenuBar() {
+        let goal = CGRect(x: 0, y: 33, width: 756, height: 949)
+        let placed = CGRect(x: 0, y: 97, width: 756, height: 885)
+        #expect(TopStrip.learnable(goal: goal, placed: placed, area: visible, visible: visible) == nil)
+    }
+
+    @Test func onlyLayoutsAgainstTheTop() {
+        let goal = CGRect(x: 0, y: 507, width: 1512, height: 475)
+        let placed = CGRect(x: 0, y: 530, width: 1512, height: 475)
+        #expect(TopStrip.learnable(goal: goal, placed: placed, area: visible, visible: visible) == nil)
+    }
+
+    @Test func aWindowThatLandedTeachesNothing() {
+        let goal = CGRect(x: 0, y: 33, width: 756, height: 949)
+        #expect(TopStrip.learnable(goal: goal, placed: goal, area: visible, visible: visible) == nil)
+    }
+}
+
+@Suite struct SettleTests {
+    let before = CGRect(x: 821, y: 87, width: 756, height: 949)
+    let target = CGRect(x: 0, y: 33, width: 1512, height: 474)
+
+    @Test func aMoveTheAppIgnoredIsTriedAgain() {
+        // Dia: took the size, stayed where it was dropped.
+        #expect(SnapFit.ignored(CGRect(x: 821, y: 87, width: 1512, height: 474), before: before, target: target, resize: true))
+        // Moved, but kept its old size.
+        #expect(SnapFit.ignored(CGRect(x: 0, y: 33, width: 756, height: 949), before: before, target: target, resize: true))
+    }
+
+    @Test func anAppsOwnSizeIsLeftAlone() {
+        // A terminal rounding to whole rows, or a dock app nudging it up a few points: not tried again.
+        #expect(!SnapFit.ignored(CGRect(x: 0, y: 33, width: 1512, height: 468), before: before, target: target, resize: true))
+        #expect(!SnapFit.ignored(CGRect(x: 0, y: 29, width: 1512, height: 474), before: before, target: target, resize: true))
+        // A window that can't be resized isn't asked again about its size.
+        #expect(!SnapFit.ignored(CGRect(x: 0, y: 33, width: 756, height: 949), before: before, target: target, resize: false))
+    }
+
+    @Test func onlyAWindowBackWhereItWasDroppedIsPutBack() {
+        let wanted = CGRect(x: 0, y: 33, width: 756, height: 883)
+        let dropped = CGRect(x: 600, y: 90, width: 756, height: 883)
+        #expect(SnapFit.slidBack(CGRect(x: 604, y: 92, width: 756, height: 883), placed: wanted, wanted: wanted, dropped: dropped))
+        // A dock app moving it up a few points.
+        #expect(!SnapFit.slidBack(CGRect(x: 0, y: 27, width: 756, height: 883), placed: wanted, wanted: wanted, dropped: dropped))
+    }
+}
+
+@Suite struct WatchTests {
+    let placed = CGRect(x: 0, y: 470, width: 1512, height: 446)
+
+    @Test func anAppSettlingOnItsOwnSizeIsLeftAlone() {
+        // Dia, half a second after a snap: 4 points taller. Putting it back made the window bob up and down.
+        #expect(!SnapFit.grewBack(CGRect(x: 0, y: 470, width: 1512, height: 450), placed: placed))
+        #expect(!SnapFit.grewBack(CGRect(x: 0, y: 470, width: 1512, height: 463), placed: placed))
+    }
+
+    @Test func macOSFillingTheScreenIsUndone() {
+        #expect(SnapFit.grewBack(CGRect(x: 0, y: 33, width: 1512, height: 949), placed: placed))
+    }
+}
+
+
+@Suite struct InsideTests {
+    let area = CGRect(x: 0, y: 33, width: 1512, height: 887)   // above a dock that starts at 920
+
+    @Test func aWindowTwoPointsOverTheDockIsMovedUp() {
+        // Dia's minimum height leaves a bottom half 2 pt taller than asked.
+        #expect(SnapFit.inside(CGRect(x: 0, y: 476, width: 1512, height: 446), area) == CGRect(x: 0, y: 474, width: 1512, height: 446))
+    }
+
+    @Test func aWindowInsideOrTooBigIsLeftAlone() {
+        #expect(SnapFit.inside(CGRect(x: 0, y: 476, width: 1512, height: 444), area) == nil)
+        #expect(SnapFit.inside(CGRect(x: 0, y: 33, width: 1512, height: 949), area) == nil)
     }
 }

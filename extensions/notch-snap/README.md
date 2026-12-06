@@ -21,7 +21,9 @@ go anywhere else and nothing happens. There is no tab: nothing appears until you
   off the screen to hide (the Doki Dock does). Each drop uses a fresh measurement, so hiding or showing the dock
   counts straight away.
 - Layouts fill the part of the display windows can use. Some displays report their full height as usable while
-  macOS keeps windows below a menu bar there; Notch Snap notices the first time and lays out below it.
+  macOS keeps windows below a menu bar there; Notch Snap notices the first time and lays out below it. It only
+  learns such a strip from a window the app otherwise moved and sized as asked, never more than a menu bar's
+  height, and forgets it whenever displays change, so one misbehaving app can't push every window down.
 
 ## Smoothness
 - A panel for each kind of display is built a second after Vehla starts, so opening one never waits on building
@@ -47,6 +49,17 @@ go anywhere else and nothing happens. There is no tab: nothing appears until you
 - After a drop the window is watched for about a second. If macOS's own "drag to the menu bar to fill" or the app
   makes it bigger again, the layout is put back. If another app moves it or makes it smaller (a dock moving
   windows off itself, say), it's left there rather than fought over. Grabbing the window again stops this at once.
+- Windows go right up to a dock, measured to the exact point, as they do to macOS's own Dock. Some dock apps
+  (DockDoor) stretch a window that stops short of them down to their edge, so leaving a gap had the two
+  disagreeing and the window's bottom bobbing up and down.
+- Where a window ended up is checked with the window server, not the app. Some apps (Dia, for one) answer with
+  an out-of-date frame for a moment, and straight after their own drag ends can ignore a move; a move that didn't
+  take is tried again, but only when the app plainly ignored it (the window is still where it was). An app that
+  picks its own size, a few points off (rounding, a terminal's rows), is left as it chose, just kept inside the
+  usable area. Afterwards, a window made clearly bigger again (macOS's fill, an app restoring its old size) or slid
+  back to where it was dropped is put back, twice at most; small changes are never fought over.
+- A window the app keeps bigger than the layout is placed against the layout's edges, then asked for the full
+  size again, so it still fills the other direction (a wide minimum doesn't cost it height).
 - When a window can't go where it was dropped, a short notice says why: the app needs a bigger window (it's
   placed as close as it goes, against the same edges and on screen), the app isn't responding, or the window
   can't be moved. Windows that can't be resized are moved to the layout's edge at their own size.
@@ -68,6 +81,8 @@ Before macOS 26 it uses a frosted blur.
   after macOS's, so it wins, but you may see the window flash full size first; turn the macOS option off (System
   Settings > Desktop & Dock > Windows) to avoid that.
 - Holding a dragged window against the very top edge can open Mission Control.
+- Other window managers that fill the screen when a window is dropped at the top edge (Swish's snap to maximize,
+  for one) react only if you let go right at the edge. Let go over a layout in the panel and Notch Snap's wins.
 - After reinstalling, quit and reopen Vehla: it keeps running the old code until then.
 
 ## Develop

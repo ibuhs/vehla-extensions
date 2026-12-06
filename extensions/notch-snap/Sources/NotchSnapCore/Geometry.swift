@@ -182,9 +182,66 @@ public enum SnapFit {
                       width: size.width, height: size.height)
     }
 
+    /// The app plainly ignored a move or resize: the window is still where (or the size) it was, though the target
+    /// is somewhere (or something) else. Only then is the move worth trying again.
+    public static func ignored(_ now: CGRect, before: CGRect, target: CGRect, resize: Bool, slack: CGFloat = 3) -> Bool {
+        func same(_ a: CGFloat, _ b: CGFloat) -> Bool { abs(a - b) <= slack }
+        let stayed = same(now.minX, before.minX) && same(now.minY, before.minY)
+        let asked = !same(target.minX, before.minX) || !same(target.minY, before.minY)
+        let kept = same(now.width, before.width) && same(now.height, before.height)
+        let askedSize = !same(target.width, before.width) || !same(target.height, before.height)
+        return (stayed && asked) || (resize && kept && askedSize)
+    }
+
+    /// How much bigger a window has to get after landing before it's put back. macOS's fill or an app restoring its
+    /// old size are far more; an app settling on its own size is a few points, a terminal row under this.
+    public static let growthToUndo: CGFloat = 24
+
+    /// Clearly bigger than where it landed: something undid the layout.
+    public static func grewBack(_ now: CGRect, placed: CGRect) -> Bool {
+        now.width > placed.width + growthToUndo || now.height > placed.height + growthToUndo
+    }
+
+    /// The same frame moved just inside `area` when it pokes over an edge, or nil when it's inside already or too
+    /// big to fit.
+    public static func inside(_ frame: CGRect, _ area: CGRect) -> CGRect? {
+        guard frame.width <= area.width + 0.5, frame.height <= area.height + 0.5 else { return nil }
+        let x = min(max(frame.minX, area.minX), area.maxX - frame.width)
+        let y = min(max(frame.minY, area.minY), area.maxY - frame.height)
+        guard abs(x - frame.minX) > 0.5 || abs(y - frame.minY) > 0.5 else { return nil }
+        return CGRect(x: x.rounded(.up), y: y.rounded(.down), width: frame.width, height: frame.height)
+    }
+
+    /// A window that had landed and then went back to where it was dropped, at the same size: an app finishing
+    /// its own drag. A small nudge (a dock app moving it off its dock) isn't this.
+    public static func slidBack(_ now: CGRect, placed: CGRect, wanted: CGRect, dropped: CGRect) -> Bool {
+        close(placed, wanted, within: 3) && !close(now, placed, within: 3)
+            && abs(now.width - placed.width) <= 3 && abs(now.height - placed.height) <= 3
+            && abs(now.minX - dropped.minX) <= 12 && abs(now.minY - dropped.minY) <= 12
+    }
+
     /// Two frames the same to within a point or two (apps round sizes to their own steps).
     public static func close(_ a: CGRect, _ b: CGRect, within slack: CGFloat = 2) -> Bool {
         abs(a.minX - b.minX) <= slack && abs(a.minY - b.minY) <= slack
             && abs(a.width - b.width) <= slack && abs(a.height - b.height) <= slack
+    }
+}
+
+/// Some displays report their whole height as usable while macOS keeps windows below a menu bar there. That strip
+/// is learnt from a window macOS held lower than asked, but only when the app clearly did everything else it was
+/// asked: an app that ignores a move (some do straight after their own drag ends) must not teach a false strip,
+/// which would then push every window on that display down.
+public enum TopStrip {
+    /// Never more than a menu bar, with or without a camera housing.
+    public static let maximum: CGFloat = 50
+
+    public static func learnable(goal: CGRect, placed: CGRect, area: CGRect, visible: CGRect) -> CGFloat? {
+        // Only layouts against the top of the usable area say anything about it.
+        guard abs(goal.minY - area.minY) < 1 else { return nil }
+        // The app took the move sideways and the new width, so it was only held down, not ignoring the move.
+        guard abs(placed.minX - goal.minX) < 2, abs(placed.width - goal.width) < 3 else { return nil }
+        let strip = (placed.minY - visible.minY).rounded()
+        guard placed.minY > area.minY + 1, strip > 0, strip <= maximum else { return nil }
+        return strip
     }
 }

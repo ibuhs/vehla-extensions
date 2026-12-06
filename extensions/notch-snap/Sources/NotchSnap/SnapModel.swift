@@ -71,6 +71,8 @@ final class SnapModel {
 
     private func rebuildPickers() {
         rebuildAfterDrag = false
+        // A different set of displays: anything learnt about their menu bars is learnt again.
+        Windows.forgetTopStrips()
         pickers.values.forEach { $0.tearDown() }
         pickers = [:]; picker = nil
         warmUp()
