@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// What to do with a folder that is added to the batch.
@@ -34,11 +35,12 @@ struct EngineOptions: Sendable {
     var quality: QualityPreset = .balanced
     var fastVideo = false
     var trashOriginals = false
+    var toolFinder: @Sendable (String) -> String? = Tools.find
     var trash: @Sendable (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }
 
     func engine(for destination: URL) -> CompressionEngine {
         CompressionEngine(destination: destination, quality: quality, fastVideo: fastVideo,
-                          trashOriginal: trashOriginals, trash: trash)
+                          trashOriginal: trashOriginals, toolFinder: toolFinder, trash: trash)
     }
 }
 
@@ -146,30 +148,89 @@ enum FolderExpansion {
         return stats
     }
 
-    /// One unit per file, each saved into a mirror of the folder inside
-    /// `destination` ("Photos" -> "Destination/Photos/…"). Hidden files and
-    /// symbolic links are skipped; packages such as .app bundles are zipped whole.
-    static func units(for folder: URL, owner: UUID, into destination: URL) throws -> [WorkUnit] {
+    struct Plan: Sendable {
+        let units: [WorkUnit]
+        /// Mirror root and subdirectories created in this call (for non-recursive rmdir cleanup).
+        let createdDirectories: [URL]
+    }
+
+    /// Removes empty directories deepest first using POSIX rmdir, never recursively.
+    static func removeEmptyDirectories(_ directories: [URL]) {
+        let unique = Array(Set(directories.map(\.standardizedFileURL)))
+        let deepestFirst = unique.sorted { a, b in
+            let ac = a.pathComponents.count, bc = b.pathComponents.count
+            return ac != bc ? ac > bc : a.path.count > b.path.count
+        }
+        for dir in deepestFirst {
+            _ = rmdir(dir.path)
+        }
+    }
+
+    /// Plans one unit per file, recording every directory created in this call so
+    /// failures leave no empty mirror directories behind.
+    static func plan(
+        for folder: URL,
+        owner: UUID,
+        into destination: URL,
+        createSubdirectory: (URL) throws -> Void = {
+            try FileManager.default.createDirectory(at: $0, withIntermediateDirectories: true)
+        }
+    ) throws -> Plan {
         if CompressionEngine.isInside(destination, folder) {
-            throw CocoaError(.fileWriteUnknown, userInfo: [
-                NSLocalizedDescriptionKey: "The destination folder is inside the folder being compressed.",
-            ])
+            throw CompressionFailure(
+                reason: .destinationInsideSource,
+                message: "The destination folder is inside the folder being compressed.",
+                suggestion: "Choose a destination folder outside the folder you are compressing."
+            )
         }
         let fm = FileManager.default
         let root = CompressionEngine.uniqueURL(in: destination, name: folder.lastPathComponent)
+        let rootExisted = fm.fileExists(atPath: root.path)
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        var createdDirectories: [URL] = rootExisted ? [] : [root]
 
-        let base = folder.standardizedFileURL.path
-        var units: [WorkUnit] = []
-        for (url, isDirectory) in entries(in: folder) {
-            let relativeParent = String(url.deletingLastPathComponent().standardizedFileURL.path.dropFirst(base.count))
-                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            let target = relativeParent.isEmpty ? root : root.appendingPathComponent(relativeParent, isDirectory: true)
-            try fm.createDirectory(at: target, withIntermediateDirectories: true)
-            units.append(WorkUnit(owner: owner, source: url, isDirectory: isDirectory,
-                                  destination: target, size: CompressionEngine.size(of: url)))
+        do {
+            let base = folder.standardizedFileURL.path
+            let rootStd = root.standardizedFileURL
+            var units: [WorkUnit] = []
+            for (url, isDirectory) in entries(in: folder) {
+                let relativeParent = String(url.deletingLastPathComponent().standardizedFileURL.path.dropFirst(base.count))
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                let target = relativeParent.isEmpty ? root : root.appendingPathComponent(relativeParent, isDirectory: true)
+                if !relativeParent.isEmpty {
+                    var cursor = target.standardizedFileURL
+                    while cursor != rootStd, CompressionEngine.isInside(cursor, rootStd) {
+                        if !fm.fileExists(atPath: cursor.path) {
+                            createdDirectories.append(cursor)
+                        }
+                        cursor = cursor.deletingLastPathComponent().standardizedFileURL
+                    }
+                    try createSubdirectory(target)
+                }
+                units.append(WorkUnit(owner: owner, source: url, isDirectory: isDirectory,
+                                      destination: target, size: CompressionEngine.size(of: url)))
+            }
+            return Plan(units: units, createdDirectories: createdDirectories)
+        } catch {
+            // Only remove empty directories created in this call, deepest first;
+            // POSIX rmdir never removes non-empty directories recursively.
+            removeEmptyDirectories(createdDirectories)
+            throw error
         }
-        return units
+    }
+
+    /// One unit per file, each saved into a mirror of the folder inside
+    /// `destination` ("Photos" -> "Destination/Photos/…"). Hidden files and
+    /// symbolic links are skipped; packages such as .app bundles are zipped whole.
+    static func units(
+        for folder: URL,
+        owner: UUID,
+        into destination: URL,
+        createSubdirectory: (URL) throws -> Void = {
+            try FileManager.default.createDirectory(at: $0, withIntermediateDirectories: true)
+        }
+    ) throws -> [WorkUnit] {
+        try plan(for: folder, owner: owner, into: destination, createSubdirectory: createSubdirectory).units
     }
 
     /// Finder metadata that is regenerated on demand and carries no user content.
@@ -214,7 +275,7 @@ enum FolderExpansion {
     /// Combines a folder's per-file results into the single row the user sees.
     static func aggregate(_ results: [CompressionResult], fileCount: Int) -> CompressionResult {
         let compressed = results.filter { $0.status == .compressed }.count
-        let failed = results.filter { $0.status == .failed }.count
+        let failed = results.filter(\.isFailure).count
         var combined = CompressionResult(status: .alreadyOptimal)
         combined.before = results.reduce(0) { $0 + $1.before }
         combined.after = results.reduce(0) { $0 + ($1.status == .compressed ? $1.after : $1.before) }
@@ -225,8 +286,21 @@ enum FolderExpansion {
             combined.message = "The folder has no files to compress."
         } else if compressed > 0 {
             combined.status = .compressed
-        } else if failed == results.count {
+        } else if !results.isEmpty, failed == results.count {
             combined.status = .failed
+            let failures = results.compactMap(\.failure)
+            let reasons = Set(failures.map(\.reason))
+            let reason: CompressionFailure.Reason = reasons.count == 1 ? (reasons.first ?? .other) : .other
+            var uniqueMessages: [String] = []
+            for failure in failures where !uniqueMessages.contains(failure.message) {
+                uniqueMessages.append(failure.message)
+            }
+            let detail = uniqueMessages.isEmpty
+                ? "\(failed) of \(fileCount) file\(fileCount == 1 ? "" : "s") failed."
+                : uniqueMessages.joined(separator: "\n")
+            let suggestion = failures.first?.suggestion
+                ?? "Review the files in this folder and try again."
+            combined.failure = CompressionFailure(reason: reason, message: detail, suggestion: suggestion)
         }
         var parts = ["\(compressed) of \(fileCount) file\(fileCount == 1 ? "" : "s") compressed"]
         if failed > 0 { parts.append("\(failed) failed") }

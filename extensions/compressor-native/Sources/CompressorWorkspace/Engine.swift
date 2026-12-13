@@ -97,9 +97,119 @@ enum QualityPreset: String, CaseIterable, Identifiable, Sendable {
 
 // MARK: - Results
 
+struct CompressionFailure: LocalizedError, Sendable, Equatable {
+    enum Reason: String, Sendable, Equatable, CaseIterable {
+        case missingTool
+        case permissionDenied
+        case emptyOrUnreadable
+        case toolError
+        case destinationInsideSource
+        case cancelled
+        case other
+
+        var label: String {
+            switch self {
+            case .missingTool: "Missing tool"
+            case .permissionDenied: "Permission denied"
+            case .emptyOrUnreadable: "Empty or unreadable file"
+            case .toolError: "Tool error"
+            case .destinationInsideSource: "Destination inside source folder"
+            case .cancelled: "Cancelled"
+            case .other: "Error"
+            }
+        }
+    }
+
+    let reason: Reason
+    let message: String
+    let suggestion: String
+    /// Complete raw tool stderr (with temporary staging paths replaced by the file name),
+    /// kept for Copy details while `message` stays concise for the row.
+    let toolOutput: String?
+
+    init(reason: Reason, message: String, suggestion: String, toolOutput: String? = nil) {
+        self.reason = reason
+        self.message = message
+        self.suggestion = suggestion
+        self.toolOutput = toolOutput
+    }
+
+    var errorDescription: String? { message }
+
+    /// Condenses raw tool stderr for the row by dropping help-pointer lines
+    /// (containing "--help") and keeping at most the last two meaningful lines.
+    static func summarizeToolOutput(_ raw: String) -> String {
+        raw.split(separator: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && !$0.localizedCaseInsensitiveContains("--help") }
+            .suffix(2)
+            .joined(separator: " | ")
+    }
+
+    func formattedDetails(fileName: String) -> String {
+        var lines = [
+            "File: \(fileName)",
+            "Reason: \(reason.label)",
+            "Message: \(message)",
+            "Suggested fix: \(suggestion)",
+        ]
+        if let toolOutput, !toolOutput.isEmpty {
+            lines.append("Tool output:\n\(toolOutput)")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    static func classify(_ error: Error, destination: URL) -> CompressionFailure {
+        if let failure = error as? CompressionFailure {
+            return failure
+        }
+        if error is CancellationError {
+            return CompressionFailure(
+                reason: .cancelled,
+                message: "Cancelled",
+                suggestion: "Run Compress again if you still want to compress this file."
+            )
+        }
+        let ns = error as NSError
+        let blocked = ns.domain == NSCocoaErrorDomain && [NSFileWriteNoPermissionError, NSFileReadNoPermissionError].contains(ns.code)
+            || ns.domain == NSPOSIXErrorDomain && [Int(EPERM), Int(EACCES)].contains(ns.code)
+        if blocked {
+            return CompressionFailure(
+                reason: .permissionDenied,
+                message: "macOS blocked access to \(destination.path). Allow Vehla under System Settings → Privacy & Security → Files & Folders.",
+                suggestion: "Open System Settings → Privacy & Security → Files & Folders and allow Vehla, or choose a different destination folder."
+            )
+        }
+        let unreadable = ns.domain == NSCocoaErrorDomain && [
+            NSFileNoSuchFileError,
+            NSFileReadNoSuchFileError,
+            NSFileReadCorruptFileError,
+            NSFileReadUnknownError,
+        ].contains(ns.code)
+            || ns.domain == NSPOSIXErrorDomain && ns.code == Int(ENOENT)
+        if unreadable {
+            return CompressionFailure(
+                reason: .emptyOrUnreadable,
+                message: error.localizedDescription,
+                suggestion: "Make sure the file still exists, opens normally, and isn't damaged."
+            )
+        }
+        return CompressionFailure(
+            reason: .other,
+            message: error.localizedDescription,
+            suggestion: "Try compressing the file again or choose a different destination folder."
+        )
+    }
+}
+
 struct CompressionResult: Sendable, Equatable {
     enum Status: Sendable, Equatable {
         case compressed, alreadyOptimal, alreadyCompressed, failed
+    }
+
+    struct FileFailure: Sendable, Equatable {
+        let relativePath: String
+        let failure: CompressionFailure
     }
 
     var status: Status
@@ -107,12 +217,19 @@ struct CompressionResult: Sendable, Equatable {
     var after: Int64 = 0
     var outputName: String?
     var message: String?
-    /// For folders compressed file by file: how many files were in it and how many failed.
+    var failure: CompressionFailure?
+    /// For folders compressed file by file: how many files were in it, how many failed,
+    /// and the per-file failure details (path relative to the folder).
     var fileCount = 1
     var failedCount = 0
+    var fileFailures: [FileFailure] = []
     /// What happened to the original when "move originals to Trash" is on.
     var trashNote: String?
     var movedToTrash = false
+
+    var isCancelled: Bool { failure?.reason == .cancelled }
+    var isFailure: Bool { status == .failed && !isCancelled }
+    var totalFailedCount: Int { isFailure ? max(1, failedCount) : failedCount }
 
     var savedBytes: Int64 { status == .compressed ? before - after : 0 }
 
@@ -120,11 +237,26 @@ struct CompressionResult: Sendable, Equatable {
         guard status == .compressed, before > 0 else { return 0 }
         return 1 - Double(after) / Double(before)
     }
-}
 
-private struct EngineError: LocalizedError {
-    let message: String
-    var errorDescription: String? { message }
+    static let maxDisplayedFileFailures = 3
+
+    static func previewFileFailures(
+        _ failures: [FileFailure],
+        limit: Int = maxDisplayedFileFailures
+    ) -> (shown: [FileFailure], overflowNote: String?) {
+        let sorted = failures.sorted {
+            $0.relativePath.localizedStandardCompare($1.relativePath) == .orderedAscending
+        }
+        guard sorted.count > limit else { return (sorted, nil) }
+        let remaining = sorted.count - limit
+        return (Array(sorted.prefix(limit)), "and \(remaining) more — use Copy details for the full list")
+    }
+
+    mutating func fail(_ failure: CompressionFailure) {
+        status = .failed
+        self.failure = failure
+        message = failure.message
+    }
 }
 
 // MARK: - Running tools
@@ -167,9 +299,20 @@ enum Tools {
             .first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
-    static func require(_ name: String, hint: String) throws -> String {
-        guard let path = find(name) else {
-            throw EngineError(message: "\(name) is not installed. \(hint)")
+    static func require(
+        _ name: String,
+        displayName: String? = nil,
+        affects: String,
+        hint: String,
+        finder: (String) -> String? = Tools.find
+    ) throws -> String {
+        guard let path = finder(name) else {
+            let label = displayName ?? name
+            throw CompressionFailure(
+                reason: .missingTool,
+                message: "\(label) isn't installed, so \(affects) can't be compressed.",
+                suggestion: hint
+            )
         }
         return path
     }
@@ -251,6 +394,8 @@ struct CompressionEngine: Sendable {
     var trashOriginal = false
     /// Overridable for tests.
     var hardwareEncoder = "hevc_videotoolbox"
+    var toolFinder: @Sendable (String) -> String? = Tools.find
+    var movePartial: @Sendable (URL, URL) throws -> Void = { try FileManager.default.moveItem(at: $0, to: $1) }
     var trash: @Sendable (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }
 
     /// A result must be at least this much smaller than the original to be kept.
@@ -279,16 +424,31 @@ struct CompressionEngine: Sendable {
         let kind = MediaKind.classify(source, isDirectory: isDirectory)
 
         do {
+            guard fm.fileExists(atPath: source.path) else {
+                throw CompressionFailure(
+                    reason: .emptyOrUnreadable,
+                    message: "This file could not be found. It may have been moved or deleted.",
+                    suggestion: "Make sure the file still exists and add it again."
+                )
+            }
             result.before = Self.size(of: source)
 
             if isDirectory, Self.isInside(destination, source) {
-                throw EngineError(message: "The destination folder is inside the folder being compressed.")
+                throw CompressionFailure(
+                    reason: .destinationInsideSource,
+                    message: "The destination folder is inside the folder being compressed.",
+                    suggestion: "Choose a destination folder outside the folder you are compressing."
+                )
             }
             // A dropped file that the sending app never finished handing over
             // arrives empty. There is nothing to compress, and copying it would
             // put an empty "original" in the destination.
             if !isDirectory, result.before == 0 {
-                throw EngineError(message: "This file is empty (0 bytes), so there's nothing to compress. If you dragged it in from another app such as Photos, add it again.")
+                throw CompressionFailure(
+                    reason: .emptyOrUnreadable,
+                    message: "This file is empty (0 bytes), so there's nothing to compress. If you dragged it in from another app such as Photos, add it again.",
+                    suggestion: "Check that the original file isn't empty, or drag it in again from the source app."
+                )
             }
             if kind == .skip {
                 _ = try copyOriginal(source)
@@ -320,7 +480,7 @@ struct CompressionEngine: Sendable {
                 output = await runProcess(plan.executable, flags + [stagedOut.path, target], currentDirectory: stage)
             } else {
                 var duration: Double?
-                if kind == .video { duration = await Self.videoDuration(stagedIn) }
+                if kind == .video { duration = await Self.videoDuration(stagedIn, finder: toolFinder) }
                 let parser = kind == .video ? Self.progressParser(duration: duration, progress) : nil
                 output = await runProcess(plan.executable, plan.arguments(stagedIn, stagedOut), onStdoutLine: parser)
                 // If the hardware encoder can't handle this video, fall back to the standard one.
@@ -336,17 +496,29 @@ struct CompressionEngine: Sendable {
 
             let tool = URL(fileURLWithPath: plan.executable).lastPathComponent
             // Tool messages name files by their staging path; show the file's own name instead.
-            let detail = output.stderr
+            let rawOutput = output.stderr
                 .replacingOccurrences(of: stagedIn.path, with: source.lastPathComponent)
                 .replacingOccurrences(of: stage.path + "/", with: "")
-                .split(separator: "\n").suffix(3).joined(separator: " | ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let detail = CompressionFailure.summarizeToolOutput(rawOutput)
+            let savedRawOutput = rawOutput.isEmpty ? nil : rawOutput
             guard output.status == 0 else {
-                throw EngineError(message: "\(tool) failed: \(detail.isEmpty ? "exit \(output.status)" : detail)")
+                throw CompressionFailure(
+                    reason: .toolError,
+                    message: "\(tool) failed: \(detail.isEmpty ? "exit \(output.status)" : detail)",
+                    suggestion: "Make sure the file opens normally and isn't damaged, or try a different quality preset.",
+                    toolOutput: savedRawOutput
+                )
             }
             // Some tools (sips) report success after skipping a file they can't
             // read. No output means failure, whatever the exit status says.
             guard fm.fileExists(atPath: stagedOut.path), Self.size(of: stagedOut) > 0 else {
-                throw EngineError(message: "\(tool) couldn't read this file\(detail.isEmpty ? "." : ": \(detail)")")
+                throw CompressionFailure(
+                    reason: .emptyOrUnreadable,
+                    message: "\(tool) couldn't read this file\(detail.isEmpty ? "." : ": \(detail)")",
+                    suggestion: "Make sure the file opens normally and isn't damaged or an unsupported package.",
+                    toolOutput: savedRawOutput
+                )
             }
 
             let after = Self.size(of: stagedOut)
@@ -363,9 +535,14 @@ struct CompressionEngine: Sendable {
                 let partial = destination.appendingPathComponent(".\(finalURL.lastPathComponent).partial")
                 do {
                     try fm.copyItem(at: stagedOut, to: partial)
-                    try fm.moveItem(at: partial, to: finalURL)
+                    try movePartial(partial, finalURL)
                 } catch {
                     try? fm.removeItem(at: partial)
+                    // Only remove the exact copy created by copyOriginal in this call;
+                    // never touch the user's original source file.
+                    if let originalCopy, Self.resolvedPath(originalCopy) != Self.resolvedPath(source) {
+                        try? fm.removeItem(at: originalCopy)
+                    }
                     throw error
                 }
                 result.status = .compressed
@@ -384,10 +561,10 @@ struct CompressionEngine: Sendable {
             progress(1)
             return result
         } catch is CancellationError {
-            result.message = "Cancelled"
+            result.fail(CompressionFailure.classify(CancellationError(), destination: destination))
             return result
         } catch {
-            result.message = Self.friendly(error, destination: destination)
+            result.fail(CompressionFailure.classify(error, destination: destination))
             return result
         }
     }
@@ -410,30 +587,34 @@ struct CompressionEngine: Sendable {
                 ["-s", "format", "heic", "-s", "formatOptions", "\(q.heicQuality)", $0.path, "--out", $1.path]
             }
         case .webp:
-            let cwebp = try Tools.require("cwebp", hint: "Install it with: brew install webp")
+            let cwebp = try Tools.require("cwebp", affects: "WebP images",
+                                          hint: "Install it with: brew install webp", finder: toolFinder)
             return Plan(outputName: name, executable: cwebp) {
                 ["-q", "\(q.webpQuality)", "-m", "6", "-metadata", "none", $0.path, "-o", $1.path]
             }
         case .png:
-            if let oxipng = Tools.find("oxipng") {
+            if let oxipng = toolFinder("oxipng") {
                 return Plan(outputName: name, executable: oxipng) {
                     ["-o", "4", "--strip", "safe", "--out", $1.path, $0.path]
                 }
             }
-            let ffmpeg = try Tools.require("ffmpeg", hint: "Install it with: brew install ffmpeg")
+            let ffmpeg = try Tools.require("ffmpeg", affects: "PNG files",
+                                           hint: "Install it with: brew install ffmpeg", finder: toolFinder)
             return Plan(outputName: name, executable: ffmpeg) {
                 ["-v", "error", "-y", "-i", $0.path, "-c:v", "png", "-compression_level", "9", "-pred", "mixed", $1.path]
             }
         case .pdf:
-            let gs = try Tools.require("gs", hint: "Install it with: brew install ghostscript")
+            let gs = try Tools.require("gs", displayName: "Ghostscript (gs)", affects: "PDFs",
+                                       hint: "Install it with: brew install ghostscript", finder: toolFinder)
             return Plan(outputName: name, executable: gs) {
                 ["-sDEVICE=pdfwrite", "-dCompatibilityLevel=1.6", "-dPDFSETTINGS=\(q.pdfSettings)",
                  "-dDetectDuplicateImages=true", "-dCompressFonts=true",
                  "-dNOPAUSE", "-dQUIET", "-dBATCH", "-sOutputFile=\($1.path)", $0.path]
             }
         case .video:
-            let ffmpeg = try Tools.require("ffmpeg", hint: "Install it with: brew install ffmpeg")
-            let codecs = await Self.audioCodecs(stagedIn)
+            let ffmpeg = try Tools.require("ffmpeg", affects: "videos",
+                                           hint: "Install it with: brew install ffmpeg", finder: toolFinder)
+            let codecs = await Self.audioCodecs(stagedIn, finder: toolFinder)
             let copyAudio = !codecs.isEmpty && codecs.allSatisfy(Self.copyableAudio.contains)
             let container = codecs.contains("apple_apac") ? "mov" : "mp4" // APAC only lives in QuickTime
             let encoder = hardware
@@ -456,15 +637,15 @@ struct CompressionEngine: Sendable {
         }
     }
 
-    private static func audioCodecs(_ url: URL) async -> [String] {
-        guard let ffprobe = Tools.find("ffprobe") else { return [] }
+    private static func audioCodecs(_ url: URL, finder: (String) -> String? = Tools.find) async -> [String] {
+        guard let ffprobe = finder("ffprobe") else { return [] }
         let out = await runProcess(ffprobe, ["-v", "error", "-select_streams", "a",
                                              "-show_entries", "stream=codec_name", "-of", "csv=p=0", url.path])
         return out.stdout.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
     }
 
-    private static func videoDuration(_ url: URL) async -> Double? {
-        guard let ffprobe = Tools.find("ffprobe") else { return nil }
+    private static func videoDuration(_ url: URL, finder: (String) -> String? = Tools.find) async -> Double? {
+        guard let ffprobe = finder("ffprobe") else { return nil }
         let out = await runProcess(ffprobe, ["-v", "error", "-show_entries", "format=duration",
                                              "-of", "csv=p=0", url.path])
         return Double(out.stdout.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -561,22 +742,33 @@ struct CompressionEngine: Sendable {
 
     static func isInside(_ child: URL, _ parent: URL) -> Bool {
         let c = resolvedPath(child), p = resolvedPath(parent)
-        return c == p || c.hasPrefix(p + "/")
+        return c == p || c.hasPrefix(p == "/" ? "/" : p + "/")
     }
 
-    /// Symbolic links resolved, so a folder reached through a link is still seen as the same folder.
-    private static func resolvedPath(_ url: URL) -> String {
-        url.standardizedFileURL.resolvingSymlinksInPath().path
-    }
-
-    private static func friendly(_ error: Error, destination: URL) -> String {
-        let ns = error as NSError
-        let blocked = ns.domain == NSCocoaErrorDomain && [NSFileWriteNoPermissionError, NSFileReadNoPermissionError].contains(ns.code)
-            || ns.domain == NSPOSIXErrorDomain && [Int(EPERM), Int(EACCES)].contains(ns.code)
-        if blocked {
-            return "macOS blocked access to \(destination.path). Allow Vehla under System Settings → Privacy & Security → Files & Folders."
+    /// The real location of `url`, with symbolic links resolved, so two paths
+    /// to the same folder compare equal. The deepest part of the path that
+    /// exists is resolved with realpath(3), then any parts that don't exist yet
+    /// (such as mirror folders about to be created) are added back unchanged.
+    /// Foundation's resolvingSymlinksInPath() isn't used: it leaves a path that
+    /// doesn't exist completely unresolved, so an existing folder and a
+    /// not-yet-created folder inside it would stop comparing as nested.
+    static func resolvedPath(_ url: URL) -> String {
+        var existing = url.standardizedFileURL
+        var missing: [String] = []
+        while true {
+            if let real = realpath(existing.path, nil) {
+                defer { free(real) }
+                var path = String(cString: real)
+                for name in missing.reversed() {
+                    path += path.hasSuffix("/") ? name : "/" + name
+                }
+                return path
+            }
+            let up = existing.deletingLastPathComponent().standardizedFileURL
+            if up.path == existing.path { return url.standardizedFileURL.path }
+            missing.append(existing.lastPathComponent)
+            existing = up
         }
-        return error.localizedDescription
     }
 }
 

@@ -6,6 +6,7 @@ struct CompressorWorkspaceView: View {
     @ObservedObject var model: CompressorModel
     @ObservedObject var themeBox: ThemeBox
     @State private var dropTargeted = false
+    @State private var copiedItemID: FileItem.ID?
 
     private var theme: VehlaWorkspaceTheme { themeBox.theme }
     private var secondary: Color { Color(nsColor: theme.secondaryTextColor) }
@@ -70,18 +71,31 @@ struct CompressorWorkspaceView: View {
             }
             .glassButton()
             .help(model.tinted ? "Switch to plain Liquid Glass" : "Switch to tinted Liquid Glass")
-            if model.phase == .finished, model.totalSaved > 0 {
-                VStack(alignment: .trailing, spacing: 0) {
-                    Text("Saved").font(.caption).foregroundStyle(secondary)
-                    Text(Format.bytes(model.totalSaved))
-                        .font(.title3.weight(.semibold).monospacedDigit())
+            if let summary = model.headerSummary {
+                if model.failedCount > 0 {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text(summary)
+                            .font(.callout.weight(.semibold).monospacedDigit())
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .glassCard(cornerRadius: 16, tint: .orange, strength: 0.35)
+                    .transition(.scale.combined(with: .opacity))
+                } else {
+                    VStack(alignment: .trailing, spacing: 0) {
+                        Text("Saved").font(.caption).foregroundStyle(secondary)
+                        Text(Format.bytes(model.totalSaved))
+                            .font(.title3.weight(.semibold).monospacedDigit())
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .glassCard(cornerRadius: 16, tint: Brand.sky, strength: 0.35)
+                    .transition(.scale.combined(with: .opacity))
                 }
-                .padding(.horizontal, 14).padding(.vertical, 8)
-                .glassCard(cornerRadius: 16, tint: Brand.sky, strength: 0.35)
-                .transition(.scale.combined(with: .opacity))
             }
         }
-        .animation(.smooth, value: model.totalSaved)
+        .animation(.smooth, value: model.headerSummary)
     }
 
     // MARK: Drop zone
@@ -134,7 +148,9 @@ struct CompressorWorkspaceView: View {
     }
 
     private func row(_ item: FileItem) -> some View {
-        HStack(spacing: 12) {
+        let hasErrorDetails = item.hasErrorDetails
+        let cardTint: Color = item.isFailed ? .red : (hasErrorDetails ? .orange : Brand.blue)
+        return HStack(alignment: hasErrorDetails ? .top : .center, spacing: 12) {
             Image(nsImage: NSWorkspace.shared.icon(forFile: item.url.path))
                 .resizable().frame(width: 38, height: 38)
             VStack(alignment: .leading, spacing: 3) {
@@ -145,7 +161,7 @@ struct CompressorWorkspaceView: View {
             trailing(item)
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
-        .glassCard(cornerRadius: 18, tint: Brand.blue, strength: 0.14)
+        .glassCard(cornerRadius: 18, tint: cardTint, strength: hasErrorDetails ? 0.18 : 0.14)
     }
 
     @ViewBuilder private func detail(_ item: FileItem) -> some View {
@@ -168,12 +184,114 @@ struct CompressorWorkspaceView: View {
                     Label(note, systemImage: result.movedToTrash ? "trash" : "info.circle")
                         .font(.caption).foregroundStyle(secondary).lineLimit(2)
                 }
+                if result.failedCount > 0 {
+                    partialFailureDetail(item: item, result: result)
+                }
             case .failed:
-                Text(result.message ?? "Failed").font(.caption).foregroundStyle(.red).lineLimit(3)
+                failedDetail(item: item, result: result)
             default:
                 Text(result.message ?? "").font(.caption).foregroundStyle(secondary).lineLimit(2)
+                if result.failedCount > 0 {
+                    partialFailureDetail(item: item, result: result)
+                }
             }
         }
+    }
+
+    private func failedDetail(item: FileItem, result: CompressionResult) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if !result.fileFailures.isEmpty {
+                let preview = CompressionResult.previewFileFailures(result.fileFailures)
+                if let summary = result.message {
+                    Text(summary)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                ForEach(Array(preview.shown.enumerated()), id: \.offset) { _, entry in
+                    Text("\(entry.relativePath) (\(entry.failure.reason.label)): \(entry.failure.message)")
+                        .font(.caption)
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+                if let overflow = preview.overflowNote {
+                    Text(overflow)
+                        .font(.caption)
+                        .foregroundStyle(secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let suggestion = result.failure?.suggestion {
+                    Text(suggestion)
+                        .font(.caption)
+                        .foregroundStyle(secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else if let failure = result.failure {
+                Text(failure.reason.label)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.red)
+                Text(failure.message)
+                    .font(.caption)
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                Text(failure.suggestion)
+                    .font(.caption)
+                    .foregroundStyle(secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text(result.message ?? "Failed")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+            copyDetailsButton(item)
+        }
+    }
+
+    private func partialFailureDetail(item: FileItem, result: CompressionResult) -> some View {
+        let preview = CompressionResult.previewFileFailures(result.fileFailures)
+        return VStack(alignment: .leading, spacing: 4) {
+            Text("\(result.failedCount) \(result.failedCount == 1 ? "file" : "files") failed (not retried)")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+            ForEach(Array(preview.shown.enumerated()), id: \.offset) { _, entry in
+                Text("\(entry.relativePath) (\(entry.failure.reason.label)): \(entry.failure.message)")
+                    .font(.caption)
+                    .foregroundStyle(secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+            if let overflow = preview.overflowNote {
+                Text(overflow)
+                    .font(.caption)
+                    .foregroundStyle(secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            copyDetailsButton(item)
+        }
+        .padding(.top, 2)
+    }
+
+    private func copyDetailsButton(_ item: FileItem) -> some View {
+        let copied = copiedItemID == item.id
+        return Button {
+            model.copyErrorDetails(for: item)
+            copiedItemID = item.id
+            Task {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                if copiedItemID == item.id { copiedItemID = nil }
+            }
+        } label: {
+            Label(copied ? "Copied" : "Copy details", systemImage: copied ? "checkmark" : "doc.on.doc")
+                .font(.caption.weight(.semibold))
+        }
+        .glassButton()
+        .controlSize(.small)
+        .padding(.top, 2)
     }
 
     @ViewBuilder private func trailing(_ item: FileItem) -> some View {
@@ -392,6 +510,14 @@ struct CompressorWorkspaceView: View {
                 Button("Cancel") { model.cancel() }.glassButton()
             case .finished:
                 Button("New Batch") { model.newBatch() }.glassButton()
+                if model.retryableFailedCount > 0 {
+                    Button { model.retryFailed() } label: {
+                        Label("Retry \(model.retryableFailedCount) failed", systemImage: "arrow.clockwise")
+                    }
+                    .glassButton(prominent: !model.canStart)
+                    .controlSize(.large)
+                    .disabled(!model.canRetryFailed)
+                }
                 if model.canStart { startButton }
             case .idle:
                 startButton

@@ -39,6 +39,10 @@ struct FileItem: Identifiable {
     }
 
     var isPending: Bool { if case .pending = state { true } else { false } }
+    var isFailed: Bool { if case .done(let r) = state { r.isFailure } else { false } }
+    var hasErrorDetails: Bool {
+        if case .done(let r) = state { r.isFailure || !r.fileFailures.isEmpty } else { false }
+    }
 }
 
 @MainActor
@@ -116,6 +120,7 @@ final class CompressorModel: ObservableObject {
 
     private let context: VehlaWorkspaceContext
     private let toolFinder: (String) -> String?
+    private let engineToolFinder: @Sendable (String) -> String?
     private let confirmTrash: () -> Bool
     private let trashAction: @Sendable (URL) throws -> Void
     private var task: Task<Void, Never>?
@@ -128,19 +133,23 @@ final class CompressorModel: ObservableObject {
     // Bookkeeping for the running batch: which job belongs to which row.
     private var runIDs: [UUID] = []
     private var unitOwners: [UUID] = []
+    private var unitSources: [URL] = []
     private var unitSizes: [Int64] = []
     private var unitProgress: [Double] = []
     private var unitResults: [Int: CompressionResult] = [:]
     private var ownerUnits: [UUID: [Int]] = [:]
+    private var ownerCreatedDirs: [UUID: [URL]] = [:]
 
     init(
         context: VehlaWorkspaceContext,
         toolFinder: @escaping (String) -> String? = { Tools.find($0) },
+        engineToolFinder: @escaping @Sendable (String) -> String? = Tools.find,
         confirmTrash: @escaping () -> Bool = CompressorModel.askToConfirmTrash,
         trash: @escaping @Sendable (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }
     ) {
         self.context = context
         self.toolFinder = toolFinder
+        self.engineToolFinder = engineToolFinder
         self.confirmTrash = confirmTrash
         self.trashAction = trash
         settings = Settings.load(from: context.dataDirectory)
@@ -211,6 +220,111 @@ final class CompressorModel: ObservableObject {
 
     var totalSaved: Int64 { results.reduce(0) { $0 + $1.savedBytes } }
 
+    /// Total failed files across all completed rows (including files that failed inside a folder).
+    var failedCount: Int { results.reduce(0) { $0 + $1.totalFailedCount } }
+
+    /// Rows whose status is `.failed` and can be re-run with "Retry failed".
+    /// Folders that partly failed (`status == .compressed`) are excluded.
+    var retryableFailedCount: Int { items.filter(\.isFailed).count }
+
+    var canRetryFailed: Bool {
+        phase == .finished && destination != nil && retryableFailedCount > 0
+    }
+
+    /// Header summary shown when a batch has finished.
+    var headerSummary: String? {
+        guard phase == .finished else { return nil }
+        switch (totalSaved > 0, failedCount > 0) {
+        case (true, true): return "Saved \(Format.bytes(totalSaved)) · \(failedCount) failed"
+        case (true, false): return "Saved \(Format.bytes(totalSaved))"
+        case (false, true): return "\(failedCount) failed"
+        case (false, false): return nil
+        }
+    }
+
+    /// Plain-text error details for copying to the clipboard.
+    func errorDetails(for item: FileItem) -> String? {
+        guard case .done(let result) = item.state else { return nil }
+        if !result.fileFailures.isEmpty {
+            let sorted = result.fileFailures.sorted {
+                $0.relativePath.localizedStandardCompare($1.relativePath) == .orderedAscending
+            }
+            var lines = ["Folder: \(item.name)"]
+            if let summary = result.message { lines.append("Summary: \(summary)") }
+            lines.append("Failed files:")
+            for entry in sorted {
+                lines.append("- \(entry.relativePath)")
+                lines.append("  Reason: \(entry.failure.reason.label)")
+                lines.append("  Message: \(entry.failure.message)")
+                lines.append("  Suggested fix: \(entry.failure.suggestion)")
+                if let toolOutput = entry.failure.toolOutput, !toolOutput.isEmpty {
+                    lines.append("  Tool output:")
+                    for rawLine in toolOutput.split(separator: "\n", omittingEmptySubsequences: false) {
+                        lines.append("    \(rawLine)")
+                    }
+                }
+            }
+            return lines.joined(separator: "\n")
+        }
+        guard result.isFailure else { return nil }
+        let failure = result.failure ?? CompressionFailure(
+            reason: .other,
+            message: result.message ?? "Failed",
+            suggestion: "Try compressing the file again or choose a different destination folder."
+        )
+        return failure.formattedDetails(fileName: item.name)
+    }
+
+    func copyErrorDetails(for item: FileItem) {
+        guard let details = errorDetails(for: item) else { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(details, forType: .string)
+    }
+
+    static func completionNotification(
+        saved: Int64,
+        compressed: Int,
+        failed: Int,
+        cancelledOnly: Bool = false,
+        stopped: Bool = false
+    ) -> (title: String, body: String) {
+        if compressed > 0, failed > 0 {
+            return (
+                title: "Compressor finished with errors",
+                body: "Saved \(Format.bytes(saved)) across \(compressed) item\(compressed == 1 ? "" : "s") · \(failed) failed."
+            )
+        }
+        if compressed > 0 {
+            return (
+                title: "Compressor finished",
+                body: "Saved \(Format.bytes(saved)) across \(compressed) item\(compressed == 1 ? "" : "s")."
+            )
+        }
+        if failed > 0 {
+            return (
+                title: "Compressor finished with errors",
+                body: "\(failed) item\(failed == 1 ? "" : "s") failed to compress."
+            )
+        }
+        if stopped {
+            return (
+                title: "Compressor stopped",
+                body: "The batch was stopped."
+            )
+        }
+        if cancelledOnly {
+            return (
+                title: "Compressor cancelled",
+                body: "Compression was cancelled."
+            )
+        }
+        return (
+            title: "Compressor finished",
+            body: "Nothing could be made smaller without losing quality."
+        )
+    }
+
     private var runItems: [FileItem] { items.filter { runIDs.contains($0.id) } }
 
     /// The whole batch, weighted by size so a big video counts for more.
@@ -231,7 +345,11 @@ final class CompressorModel: ObservableObject {
     func addFiles(_ urls: [URL], imported: Bool = false) {
         guard phase != .running else { return }
         notice = nil
-        if phase == .finished { items.removeAll(); phase = .idle }
+        if phase == .finished {
+            items.forEach(discardImport)
+            items.removeAll()
+            phase = .idle
+        }
         for url in urls where !items.contains(where: { $0.url == url }) {
             var isDir: ObjCBool = false
             guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
@@ -348,12 +466,23 @@ final class CompressorModel: ObservableObject {
 
     func start() {
         guard canStart, let destination else { return }
+        run(items.filter(\.isPending), destination: destination)
+    }
+
+    /// Re-queues only rows whose status is `.failed` (not successful or partly-failed
+    /// folders) and runs them again with the current settings.
+    func retryFailed() {
+        guard canRetryFailed, let destination else { return }
+        run(items.filter(\.isFailed), destination: destination)
+    }
+
+    private func run(_ work: [FileItem], destination: URL) {
+        guard !work.isEmpty else { return }
         guard FileManager.default.isWritableFile(atPath: destination.path) else {
             context.showMessage("Vehla can't write to that folder. Choose another destination.")
             return
         }
 
-        let work = items.filter(\.isPending)
         if let problem = Preflight.check(
             destinationBytes: work.reduce(0) { $0 + $1.size },
             stagingSizes: work.map { $0.compressesContents ? $0.largestFile : $0.size },
@@ -367,7 +496,8 @@ final class CompressorModel: ObservableObject {
         notice = nil
         phase = .running
         runIDs = work.map(\.id)
-        unitOwners = []; unitSizes = []; unitProgress = []; unitResults = [:]; ownerUnits = [:]
+        unitOwners = []; unitSources = []; unitSizes = []; unitProgress = []
+        unitResults = [:]; ownerUnits = [:]; ownerCreatedDirs = [:]
         for item in work { setState(item.id, .working(0)) }
         CompressionEngine.resetNameReservations()
         let control = BatchControl()
@@ -379,23 +509,25 @@ final class CompressorModel: ObservableObject {
         )
 
         let options = EngineOptions(quality: quality, fastVideo: fastVideo,
-                                    trashOriginals: trashOriginals, trash: trashAction)
+                                    trashOriginals: trashOriginals, toolFinder: engineToolFinder,
+                                    trash: trashAction)
         let jobs = work.map { (id: $0.id, url: $0.url, isDirectory: $0.isDirectory,
                                size: $0.size, contents: $0.compressesContents, imported: $0.isImported) }
 
         task = Task { [weak self] in
             // Listing big folders can take a moment, so do it off the main thread.
-            let planned: [(UUID, Result<[WorkUnit], Error>)] = await Task.detached {
+            let planned: [(UUID, Result<FolderExpansion.Plan, Error>)] = await Task.detached {
                 jobs.map { job in
                     guard job.contents else {
-                        return (job.id, .success([WorkUnit(owner: job.id, source: job.url, isDirectory: job.isDirectory,
-                                                           destination: destination, size: job.size, imported: job.imported)]))
+                        let unit = WorkUnit(owner: job.id, source: job.url, isDirectory: job.isDirectory,
+                                            destination: destination, size: job.size, imported: job.imported)
+                        return (job.id, .success(FolderExpansion.Plan(units: [unit], createdDirectories: [])))
                     }
-                    return (job.id, Result { try FolderExpansion.units(for: job.url, owner: job.id, into: destination) })
+                    return (job.id, Result { try FolderExpansion.plan(for: job.url, owner: job.id, into: destination) })
                 }
             }.value
             guard let model = self else { return }
-            let units = model.prepare(planned)
+            let units = model.prepare(planned, destination: destination)
             guard !Task.isCancelled else { model.finish(); return }
 
             await BatchRunner.run(
@@ -412,21 +544,23 @@ final class CompressorModel: ObservableObject {
     }
 
     /// Records which job belongs to which row; rows that couldn't be planned fail now.
-    private func prepare(_ planned: [(UUID, Result<[WorkUnit], Error>)]) -> [WorkUnit] {
+    private func prepare(_ planned: [(UUID, Result<FolderExpansion.Plan, Error>)], destination: URL) -> [WorkUnit] {
         var units: [WorkUnit] = []
         for (owner, outcome) in planned {
             switch outcome {
-            case .success(let list):
-                ownerUnits[owner] = Array(units.count..<(units.count + list.count))
-                units += list
-                if list.isEmpty { completeOwner(owner) }
+            case .success(let plan):
+                ownerUnits[owner] = Array(units.count..<(units.count + plan.units.count))
+                ownerCreatedDirs[owner] = plan.createdDirectories
+                units += plan.units
+                if plan.units.isEmpty { completeOwner(owner) }
             case .failure(let error):
                 var failed = CompressionResult(status: .failed)
-                failed.message = error.localizedDescription
+                failed.fail(CompressionFailure.classify(error, destination: destination))
                 setState(owner, .done(failed))
             }
         }
         unitOwners = units.map(\.owner)
+        unitSources = units.map(\.source)
         unitSizes = units.map(\.size)
         unitProgress = Array(repeating: 0, count: units.count)
         return units
@@ -441,7 +575,7 @@ final class CompressorModel: ObservableObject {
     private func unitFinished(_ index: Int, _ result: CompressionResult) {
         guard index < unitProgress.count else { return }
         // A job stopped by Cancel goes back to the queue rather than showing as failed.
-        if result.status == .failed, result.message == "Cancelled" { return }
+        if result.isCancelled { return }
         unitResults[index] = result
         unitProgress[index] = 1
         let owner = unitOwners[index]
@@ -460,6 +594,32 @@ final class CompressorModel: ObservableObject {
         setState(owner, .working(min(0.99, done / total)))
     }
 
+    private func aggregateFolder(item: FileItem, indices: [Int]) -> CompressionResult {
+        let results = indices.compactMap { unitResults[$0] }
+        var combined = FolderExpansion.aggregate(results, fileCount: indices.count)
+        let base = item.url.standardizedFileURL.path
+        var failures: [CompressionResult.FileFailure] = []
+        for idx in indices {
+            guard let result = unitResults[idx], result.isFailure, idx < unitSources.count else { continue }
+            let source = unitSources[idx]
+            let full = source.standardizedFileURL.path
+            let relative = full.hasPrefix(base + "/")
+                ? String(full.dropFirst(base.count + 1))
+                : source.lastPathComponent
+            let failure = result.failure ?? CompressionFailure(
+                reason: .other,
+                message: result.message ?? "Failed",
+                suggestion: "Try compressing this file again."
+            )
+            failures.append(CompressionResult.FileFailure(relativePath: relative, failure: failure))
+        }
+        failures.sort {
+            $0.relativePath.localizedStandardCompare($1.relativePath) == .orderedAscending
+        }
+        combined.fileFailures = failures
+        return combined
+    }
+
     private func completeOwner(_ owner: UUID) {
         guard let item = items.first(where: { $0.id == owner }) else { return }
         let indices = ownerUnits[owner, default: []]
@@ -467,12 +627,16 @@ final class CompressorModel: ObservableObject {
         guard item.compressesContents else {
             if let result = results.first {
                 setState(owner, .done(result))
-                // The original is now saved in the destination; our copy has done its job.
-                discardImport(item)
+                // Only discard Compressor's copy once the original was saved; keep it on failure for retry.
+                if result.status != .failed { discardImport(item) }
             }
             return
         }
-        var combined = FolderExpansion.aggregate(results, fileCount: indices.count)
+        var combined = aggregateFolder(item: item, indices: indices)
+        if combined.status == .failed {
+            // Every file failed; remove empty mirror directories via rmdir so retry doesn't create duplicates.
+            FolderExpansion.removeEmptyDirectories(ownerCreatedDirs[owner, default: []])
+        }
         // Every mirrored file went to the Trash. The folder itself may follow
         // only if nothing the mirror never received is still inside it.
         if runTrashOriginals, combined.movedToTrash, results.count == indices.count {
@@ -506,8 +670,15 @@ final class CompressorModel: ObservableObject {
             let indices = ownerUnits[item.id, default: []]
             let results = indices.compactMap { unitResults[$0] }
             if item.compressesContents, !results.isEmpty {
-                setState(item.id, .done(FolderExpansion.aggregate(results, fileCount: indices.count)))
+                let combined = aggregateFolder(item: item, indices: indices)
+                if combined.status == .failed {
+                    FolderExpansion.removeEmptyDirectories(ownerCreatedDirs[item.id, default: []])
+                }
+                setState(item.id, .done(combined))
             } else {
+                if item.compressesContents {
+                    FolderExpansion.removeEmptyDirectories(ownerCreatedDirs[item.id, default: []])
+                }
                 setState(item.id, .pending)
             }
         }
@@ -515,12 +686,18 @@ final class CompressorModel: ObservableObject {
 
         let done = runItems.compactMap { if case .done(let r) = $0.state { r } else { nil } }
         let compressed = done.filter { $0.status == .compressed }.count
-        context.notify(
-            title: "Compressor finished",
-            body: compressed > 0
-                ? "Saved \(Format.bytes(totalSaved)) across \(compressed) item\(compressed == 1 ? "" : "s")."
-                : "Nothing could be made smaller without losing quality."
+        let failed = done.reduce(0) { $0 + $1.totalFailedCount }
+        let saved = done.reduce(0) { $0 + $1.savedBytes }
+        let stopped = done.isEmpty && runIDs.isEmpty
+        let cancelledOnly = done.isEmpty && !runIDs.isEmpty
+        let note = Self.completionNotification(
+            saved: saved,
+            compressed: compressed,
+            failed: failed,
+            cancelledOnly: cancelledOnly,
+            stopped: stopped
         )
+        context.notify(title: note.title, body: note.body)
         if openWhenDone, done.contains(where: { $0.status != .failed }) { openDestination() }
     }
 }
