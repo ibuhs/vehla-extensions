@@ -46,7 +46,10 @@ final class SystemCalendar {
         guard let end = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: day)) else { return [] }
         let predicate = store.predicateForIncompleteReminders(withDueDateStarting: nil, ending: end, calendars: nil)
         return await withCheckedContinuation { continuation in
-            store.fetchReminders(matching: predicate) { reminders in
+            // EventKit calls back on its own queue. `@Sendable` keeps this closure, and the ones inside it, from
+            // inheriting this class's main-actor isolation; without it Swift's runtime check stops the whole app
+            // as soon as there is a reminder to convert.
+            store.fetchReminders(matching: predicate) { @Sendable reminders in
                 let items = (reminders ?? []).map {
                     ReminderItem(id: $0.calendarItemIdentifier, title: $0.title ?? "Reminder",
                                  due: $0.dueDateComponents.flatMap { calendar.date(from: $0) })

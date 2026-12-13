@@ -2,7 +2,7 @@
   "apiVersion": 4,
   "id": "com.michaelwiseman.vehla.today",
   "name": "Today",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Your day at a glance: a short brief of your schedule, reminders and weather, with an optional AI summary from Anthropic, OpenAI, Gemini, DeepSeek or any compatible endpoint, plus a meeting countdown with a Join button. Requires Vehla 9.2 or later.",
   "author": "Michael Wiseman",
   "runtime": "notch",
