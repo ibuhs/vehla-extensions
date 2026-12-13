@@ -19,7 +19,7 @@ public enum Apps {
         return paths.compactMap(read).sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
 
-    static func read(_ path: String) -> InstalledApp? {
+    public static func read(_ path: String) -> InstalledApp? {
         let contents = path + "/Contents"
         guard let data = FileManager.default.contents(atPath: contents + "/Info.plist"),
               let info = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any],
@@ -33,6 +33,7 @@ public enum Apps {
             path: path, name: ((path as NSString).lastPathComponent as NSString).deletingPathExtension,
             bundleID: bundleID, version: version, build: (info["CFBundleVersion"] as? String) ?? "",
             feed: feed?.scheme == "https" ? feed : nil, fromAppStore: store,
-            electronConfig: try? String(contentsOfFile: contents + "/Resources/app-update.yml", encoding: .utf8))
+            electronConfig: try? String(contentsOfFile: contents + "/Resources/app-update.yml", encoding: .utf8),
+            edKey: (info["SUPublicEDKey"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 }

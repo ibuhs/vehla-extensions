@@ -1,0 +1,11 @@
+{
+  "publisher": {
+    "id": "com.michaelwiseman.publisher",
+    "name": "Michael Wiseman",
+    "keyID": "release-2026-12",
+    "publicKey": "uMTJ8+ma9MWb6RdXTZSYZxhIiC0Cr+RMvlvZRLReCVY="
+  },
+  "publicKeyFingerprintSHA256": "9311de8a3a3ee1415624577eab97f7d342c183cdcf4d0eb0bb2cb8134401b000",
+  "sha256": "c8818d6029887dea720659ec10f539fd1648546af8d3264b3c74a6044461e1bc",
+  "signature": "BdNotCd9LvILjt92XJoLnIWUkKYqnsz+0/UbDZ3chopF6wj1n9EXNbUSPFj+Ok+bWauB+oXO68LCwr5hMf5GBQ=="
+}

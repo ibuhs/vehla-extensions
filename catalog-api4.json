@@ -352,7 +352,7 @@
         "apiVersion": 4,
         "id": "com.michaelwiseman.vehla.updater",
         "name": "Updater",
-        "version": "1.3.0",
+        "version": "1.5.0",
         "description": "Checks a few times a day for updates to your apps, Homebrew formulae and casks, global npm packages and App Store apps. Updates Homebrew and npm in one click and hands the rest to the app, the App Store or the developer.",
         "author": "Michael Wiseman",
         "runtime": "notch",
@@ -383,16 +383,16 @@
           ]
         }
       },
-      "archiveURL": "https://raw.githubusercontent.com/ibuhs/vehla-extensions/main/packages/updater-1.3.0.zip",
-      "sha256": "e0b3315c5096596edf322a69fe19e8ece6e475e3d13f501977f4d770397613ed",
+      "archiveURL": "https://raw.githubusercontent.com/ibuhs/vehla-extensions/main/packages/updater-1.5.0.zip",
+      "sha256": "c8818d6029887dea720659ec10f539fd1648546af8d3264b3c74a6044461e1bc",
       "archiveRoot": "updater",
       "publisher": {
-        "id": "com.ibuhs.publisher",
-        "name": "ibuhs",
-        "keyID": "release-2026-07",
-        "publicKey": "PiJ1hO4qXMtj59USYH3BHV6M1DZrAqRdEgxQgAFJQdk="
+        "id": "com.michaelwiseman.publisher",
+        "name": "Michael Wiseman",
+        "keyID": "release-2026-12",
+        "publicKey": "uMTJ8+ma9MWb6RdXTZSYZxhIiC0Cr+RMvlvZRLReCVY="
       },
-      "signature": "KYX1SEF4dsAhKbvmhYWnCqvETOau6EiMrY9IdZwc8ISDVV2ffj0Oo86hIS4Dyao2A4C8ikRkpwN693pajeHGAA=="
+      "signature": "BdNotCd9LvILjt92XJoLnIWUkKYqnsz+0/UbDZ3chopF6wj1n9EXNbUSPFj+Ok+bWauB+oXO68LCwr5hMf5GBQ=="
     },
     {
       "manifest": {

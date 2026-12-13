@@ -21,7 +21,8 @@ public final class UpdaterPlugin: NSObject, VehlaNotchPlugin {
 
     @MainActor
     public func tab(_ tabID: String, isVisible: Bool) {
-        if tabID == "updater", !isVisible { model.tabHidden() }
+        guard tabID == "updater" else { return }
+        if isVisible { model.tabShown() } else { model.tabHidden() }
     }
 
     @MainActor

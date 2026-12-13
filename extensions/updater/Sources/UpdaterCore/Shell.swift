@@ -18,24 +18,27 @@ public enum Shell {
     /// Output beyond this is dropped, so a runaway tool can't fill memory.
     static let outputLimit = 32 << 20
 
+    /// - Parameter input: what the tool reads, if anything; otherwise it reads nothing.
     public static func run(_ path: String, _ arguments: [String], environment: [String: String] = [:],
-                           timeout: TimeInterval = 120) async -> CommandResult {
+                           input: Data? = nil, timeout: TimeInterval = 120) async -> CommandResult {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
-                continuation.resume(returning: runNow(path, arguments, environment: environment, timeout: timeout))
+                continuation.resume(returning: runNow(path, arguments, environment: environment, input: input, timeout: timeout))
             }
         }
     }
 
-    private static func runNow(_ path: String, _ arguments: [String], environment: [String: String],
+    private static func runNow(_ path: String, _ arguments: [String], environment: [String: String], input: Data?,
                                timeout: TimeInterval) -> CommandResult {
         let fm = FileManager.default
         // Both streams go to private files, not pipes: nothing can block on a full pipe, and a helper a tool leaves
         // running can't keep us waiting by holding a pipe open.
         let base = fm.temporaryDirectory.appendingPathComponent("updater-\(UUID().uuidString)")
         let outFile = base.appendingPathExtension("out"), errFile = base.appendingPathExtension("err")
+        let inFile = base.appendingPathExtension("in")
         for file in [outFile, errFile] { fm.createFile(atPath: file.path, contents: nil, attributes: [.posixPermissions: 0o600]) }
-        defer { for file in [outFile, errFile] { try? fm.removeItem(at: file) } }
+        if let input { fm.createFile(atPath: inFile.path, contents: input, attributes: [.posixPermissions: 0o600]) }
+        defer { for file in [outFile, errFile, inFile] { try? fm.removeItem(at: file) } }
         guard let out = try? FileHandle(forWritingTo: outFile), let err = try? FileHandle(forWritingTo: errFile) else {
             return CommandResult(status: 127, output: Data(), errors: "Couldn't create a temporary file.")
         }
@@ -52,7 +55,9 @@ public enum Shell {
         env["HOMEBREW_NO_ENV_HINTS"] = "1"
         for (key, value) in environment { env[key] = value }
         process.environment = env
-        process.standardInput = FileHandle.nullDevice
+        let reading = input == nil ? nil : try? FileHandle(forReadingFrom: inFile)
+        defer { try? reading?.close() }
+        process.standardInput = reading ?? FileHandle.nullDevice
         process.standardOutput = out
         process.standardError = err
         process.qualityOfService = .utility      // never competes with what you're doing

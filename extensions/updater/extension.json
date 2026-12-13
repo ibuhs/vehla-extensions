@@ -2,7 +2,7 @@
   "apiVersion": 4,
   "id": "com.michaelwiseman.vehla.updater",
   "name": "Updater",
-  "version": "1.3.0",
+  "version": "1.5.0",
   "description": "Checks a few times a day for updates to your apps, Homebrew formulae and casks, global npm packages and App Store apps. Updates Homebrew and npm in one click and hands the rest to the app, the App Store or the developer.",
   "author": "Michael Wiseman",
   "runtime": "notch",

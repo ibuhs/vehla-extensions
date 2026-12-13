@@ -2,7 +2,11 @@ import Foundation
 
 public enum Parsers {
     /// `brew outdated --json=v2`
-    public static func brewOutdated(_ data: Data) -> [Update] {
+    public static func brewOutdated(_ data: Data) -> [Update] { brewOutdatedChecked(data) ?? [] }
+
+    /// As `brewOutdated`, but nil when the output isn't Homebrew's list at all, so a failed check is never taken
+    /// to mean "nothing is outdated".
+    public static func brewOutdatedChecked(_ data: Data) -> [Update]? {
         struct Output: Decodable {
             struct Item: Decodable {
                 let name: String
@@ -13,7 +17,7 @@ public enum Parsers {
             let formulae: [Item]
             let casks: [Item]
         }
-        guard let output = try? JSONDecoder().decode(Output.self, from: data) else { return [] }
+        guard let output = try? JSONDecoder().decode(Output.self, from: data) else { return nil }
         func map(_ items: [Output.Item], cask: Bool) -> [Update] {
             items.filter { $0.pinned != true && PackageName.isSafe($0.name) }.map {
                 Update(name: $0.name, installed: Version.clean($0.installed_versions.last), latest: Version.clean($0.current_version),
@@ -68,14 +72,18 @@ public enum Parsers {
               object["deprecated"] as? Bool != true, object["disabled"] as? Bool != true,
               let artifacts = object["artifacts"] as? [[String: Any]] else { return nil }
         let targets = appTargets(artifacts)
-        guard targets.contains(where: { ($0 as NSString).lastPathComponent == appFileName }) else { return nil }
+        let installsThisFile = targets.contains { ($0 as NSString).lastPathComponent == appFileName }
+        let sameApp = names(artifacts, bundleID: bundleID)
+        // A cask that installs through a package (Microsoft Office, Zoom) names no app file, but it does name the
+        // app's bundle identifier. That is enough to read its version, never to adopt it.
+        guard installsThisFile || sameApp else { return nil }
         let homepage = (object["homepage"] as? String).flatMap(URL.init(string:))
         let kinds = Set(artifacts.flatMap(\.keys))
         let dependsOn = object["depends_on"] as? [String: Any] ?? [:]
-        let plain = kinds.isSubset(of: plainArtifacts) && dependsOn["cask"] == nil && dependsOn["formula"] == nil
+        let plain = installsThisFile && kinds.isSubset(of: plainArtifacts) && dependsOn["cask"] == nil && dependsOn["formula"] == nil
         return Cask(token: token, version: Version.clean(version), homepage: homepage?.scheme == "https" ? homepage : nil,
-                    selfUpdates: object["auto_updates"] as? Bool == true, sameApp: names(artifacts, bundleID: bundleID),
-                    targets: targets, plain: plain)
+                    selfUpdates: object["auto_updates"] as? Bool == true, sameApp: sameApp,
+                    targets: installsThisFile ? targets : [], plain: plain)
     }
 
     /// Where each app the cask installs ends up: the catalogue gives the full path, renames included.
@@ -119,6 +127,8 @@ public enum Parsers {
         // "Bartender 5" is the cask "bartender".
         let words = base.split(separator: " ")
         if words.count > 1, words.last!.allSatisfy(\.isNumber) { tokens.append(token(words.dropLast().joined(separator: " "))) }
+        // "zoom.us" is the cask "zoom".
+        if let dot = base.firstIndex(of: "."), dot != base.startIndex { tokens.append(token(String(base[..<dot]))) }
         var seen = Set<String>()
         return tokens.filter { !$0.isEmpty && seen.insert($0).inserted }
     }
@@ -147,6 +157,21 @@ public enum Parsers {
     public static func yamlVersion(_ text: String) -> String? {
         text.split(whereSeparator: \.isNewline).first { $0.hasPrefix("version:") }
             .map { $0.dropFirst("version:".count).trimmingCharacters(in: CharacterSet(charactersIn: " '\"")) }
+    }
+
+    /// The newest of a list of GitHub releases (`/releases`), betas included only when asked for. Drafts never.
+    public static func githubReleases(_ data: Data, includeBetas: Bool) -> (version: String, page: URL?, beta: Bool)? {
+        struct Release: Decodable { let tag_name: String; let html_url: String?; let prerelease: Bool?; let draft: Bool? }
+        guard let releases = try? JSONDecoder().decode([Release].self, from: data) else { return nil }
+        let usable = releases.filter { release in
+            let version = Version.clean(release.tag_name)
+            let beta = release.prerelease == true || Version.isPrerelease(version)
+            return release.draft != true && (includeBetas || !beta) && version.first?.isNumber == true
+        }
+        guard let newest = usable.max(by: { Version.compare($0.tag_name, $1.tag_name) == .orderedAscending }) else { return nil }
+        let version = Version.clean(newest.tag_name)
+        let page = newest.html_url.flatMap(URL.init(string:)).flatMap { $0.scheme == "https" ? $0 : nil }
+        return (version, page, newest.prerelease == true || Version.isPrerelease(version))
     }
 
     public static func githubRelease(_ data: Data) -> (version: String, page: URL?)? {

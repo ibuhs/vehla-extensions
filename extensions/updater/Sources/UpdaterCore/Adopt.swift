@@ -35,11 +35,18 @@ public struct Adoptable: Codable, Sendable, Equatable, Identifiable {
     public var installed: String
     public var latest: String
     public var method: Method
+    /// Optional, as in reports saved before they existed.
+    public var bundleID: String?
+    /// The app keeps itself up to date (the cask says so, or it has its own update feed).
+    public var updatesItself: Bool?
     public var id: String { path }
+    /// What a "Never adopt" choice is saved under: the app, wherever it is.
+    public var ruleKey: String { bundleID ?? path }
 
-    public init(name: String, path: String, token: String, installed: String, latest: String, method: Method) {
+    public init(name: String, path: String, token: String, installed: String, latest: String, method: Method,
+                bundleID: String? = nil, updatesItself: Bool? = nil) {
         self.name = name; self.path = path; self.token = token; self.installed = installed
-        self.latest = latest; self.method = method
+        self.latest = latest; self.method = method; self.bundleID = bundleID; self.updatesItself = updatesItself
     }
 
     /// nil when Homebrew shouldn't take the app over. Every condition is a way it could go wrong:
@@ -48,7 +55,7 @@ public struct Adoptable: Codable, Sendable, Equatable, Identifiable {
     /// - your copy is newer than Homebrew's (a beta or nightly), so Homebrew would record the wrong version;
     /// - it may not be the same app at all.
     public static func offer(_ cask: Cask, for app: InstalledApp) -> Adoptable? {
-        guard !app.fromAppStore, PackageName.isSafe(cask.token), cask.plain,
+        guard !app.fromAppStore, AdoptPolicy.exception(bundleID: app.bundleID, name: app.name) == nil, PackageName.isSafe(cask.token), cask.plain,
               app.path.hasPrefix("/Applications/"), cask.targets.contains(app.path),
               !Version.isNewer(app.version, than: cask.version) else { return nil }
         let sameVersion = Version.clean(cask.version) == Version.clean(app.version)
@@ -68,13 +75,15 @@ public struct Adoptable: Codable, Sendable, Equatable, Identifiable {
             return nil
         }
         return Adoptable(name: app.name, path: app.path, token: cask.token, installed: app.version,
-                         latest: Version.clean(cask.version), method: method)
+                         latest: Version.clean(cask.version), method: method, bundleID: app.bundleID,
+                         updatesItself: cask.selfUpdates || app.feed != nil || app.electronConfig != nil)
     }
 
     public var action: UpdateAction { method == .adopt ? .brewAdopt(token: token) : .brewReplace(token: token) }
 
     public var asUpdate: Update {
-        Update(name: name, installed: installed, latest: latest, source: .caskIndex, action: action, appPath: path)
+        Update(name: name, installed: installed, latest: latest, source: .caskIndex, action: action, appPath: path,
+               bundleID: bundleID)
     }
 }
 
@@ -85,7 +94,7 @@ public enum BrewCommand {
         case .brewUpgrade(let name, let cask): return ["upgrade", cask ? "--cask" : "--formula", name]
         case .brewAdopt(let token): return ["install", "--cask", "--adopt", token]
         case .brewReplace(let token): return ["install", "--cask", "--force", token]
-        case .npmInstall, .openApp, .openURL: return nil
+        case .npmInstall, .openApp, .openURL, .sparkleInstall: return nil
         }
     }
 }
@@ -115,10 +124,17 @@ public struct Runner: Sendable {
     let npm: String?
     let backups: URL
     let isRunning: @Sendable (String) async -> Bool
+    let sparkle: SparkleInstaller
 
+    /// - Parameters:
+    ///   - quit: asks an app to quit, as ⌘Q would, and says whether it did.
+    ///   - launch: opens an app again after it was updated.
     public init(brew: String?, npm: String?, backups: URL, isRunning: @escaping @Sendable (String) async -> Bool,
+                quit: @escaping @Sendable (String) async -> Bool = { _ in false },
+                launch: @escaping @Sendable (String) async -> Void = { _ in },
                 run: @escaping Run = { await Shell.run($0, $1, environment: $2, timeout: $3) }) {
         self.brew = brew; self.npm = npm; self.backups = backups; self.isRunning = isRunning; self.run = run
+        sparkle = SparkleInstaller(backups: backups, isRunning: isRunning, quit: quit, launch: launch)
     }
 
     public static let backupDays = 7
@@ -133,6 +149,8 @@ public struct Runner: Sendable {
             guard let brewArguments = BrewCommand.arguments(update.action), let name = brewArguments.last,
                   PackageName.isSafe(name) else { return fail(update, "That package name isn't valid.", "") }
             tool = brew; program = "brew"; arguments = brewArguments
+        case .sparkleInstall(let path, let download):
+            return await sparkle.install(update, path: path, download: download)
         case .openApp, .openURL:
             return fail(update, "That isn't something Updater installs.", "")
         }
